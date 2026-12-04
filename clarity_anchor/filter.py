@@ -1,6 +1,7 @@
 """Scalar Kalman filter on y = 1/K_eff (default inverse estimator) or K_eff (ratio mode); see spec §4."""
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import numpy as np
@@ -11,12 +12,31 @@ X0 = 1.0  # ground-calibration prior: nominal gain
 P0 = 0.3**2  # prior variance (generous: ±30 % calibration, plus unknown g and eps_B)
 Q_REL = DRIFT_SIGMA_WEEK**2 / WEEK  # relative random-walk variance per second
 
+# Round 4: innovation gate. An update whose normalised innovation |nis| = |z - x| / sqrt(P + R) exceeds the gate is
+# an anomaly (storm-time gauge non-linearity, a gain step, a bad arc). It is always flagged; the action decides what
+# the filter does with it:
+#   "flag"    - use the measurement as usual (estimates identical to the ungated filter), only tag it
+#   "inflate" - use it with R inflated so that the normalised innovation equals the gate
+#   "hold"    - skip the update (state and variance keep their predicted values)
+GATE_ACTIONS = ("flag", "inflate", "hold")
+NIS_GATE = 3.0  # the round-4 stress runs use |nis| > 3
+
 
 @dataclass
 class KFResult:
     t: np.ndarray  # update times
     x: np.ndarray  # posterior estimate after each update
     P: np.ndarray  # posterior variance
+    nis: np.ndarray | None = None  # round 4: normalised innovation of each update (prior state, prior variance + R)
+    degraded: np.ndarray | None = None  # round 4: True where the innovation gate fired (None: gate off)
+
+    def degraded_at(self, tq):
+        """Causal degraded flag: that of the latest update with time <= tq (False before the first, or gate off)."""
+        tq = np.asarray(tq, float)
+        if self.degraded is None:
+            return np.zeros(tq.shape, bool)
+        i = np.searchsorted(self.t, tq, side="right") - 1
+        return np.where(i >= 0, self.degraded[np.clip(i, 0, None)], False)
 
     def at(self, tq):
         """Causal estimate: latest posterior with update time <= tq (prior X0 before the first)."""
@@ -30,17 +50,57 @@ class KFResult:
         return np.sqrt(np.where(i >= 0, self.P[np.clip(i, 0, None)], P0))
 
 
-def run(t_meas, z, R, x0=X0, p0=P0, q_rel=Q_REL, t0=0.0) -> KFResult:
+def _check_gate(nis_gate, gate_action, z, R):
+    """DbC (daemon zone): fail fast on a hostile gate. Returns the gate as a float, or None when it is off."""
+    if gate_action not in GATE_ACTIONS:
+        raise ValueError(f"gate_action must be one of {GATE_ACTIONS}, got {gate_action!r}")
+    if nis_gate is None:
+        return None
+    if isinstance(nis_gate, bool) or not isinstance(nis_gate, (int, float, np.integer, np.floating)) or not (
+            math.isfinite(nis_gate) and nis_gate > 0.0):
+        raise ValueError(f"nis_gate must be a finite number > 0 or None, got {nis_gate!r}")
+    # NaN compares false with everything, so a NaN innovation would never trip the gate: reject it up front
+    if not (np.all(np.isfinite(np.asarray(z, float))) and np.isfinite(R) and R >= 0):
+        raise ValueError("run: with the innovation gate on, measurements and R must be finite (R >= 0)")
+    return float(nis_gate)
+
+
+def _nis(nu: float, S: float) -> float:
+    """Normalised innovation nu / sqrt(S); a zero-variance innovation is 0 when it is exactly met, else infinite."""
+    if S > 0.0:
+        return nu / math.sqrt(S)
+    return 0.0 if nu == 0.0 else math.copysign(math.inf, nu)
+
+
+def run(t_meas, z, R, x0=X0, p0=P0, q_rel=Q_REL, t0=0.0, nis_gate=None, gate_action="flag") -> KFResult:
+    """Scalar random-walk Kalman filter. nis_gate=None (default) is the round-2 filter bit for bit.
+
+    Round 4: with nis_gate set, an update with |nis| > nis_gate is flagged in KFResult.degraded and handled
+    according to gate_action (see GATE_ACTIONS). KFResult.nis is filled in either case.
+    """
+    gate = _check_gate(nis_gate, gate_action, z, R)
     x, P, tp = float(x0), float(p0), float(t0)
-    xs, Ps = np.empty(len(z)), np.empty(len(z))
+    n = len(z)
+    xs, Ps, nis = np.empty(n), np.empty(n), np.empty(n)
+    degraded = None if gate is None else np.zeros(n, bool)
     for k, (tk, zk) in enumerate(zip(t_meas, z)):
         P += q_rel * x * x * (tk - tp)  # random-walk predict (state unchanged)
-        G = P / (P + R)
-        x += G * (zk - x)
-        P *= 1.0 - G
+        nu = zk - x
+        nis[k] = _nis(nu, P + R)
+        Rk = R
+        fired = gate is not None and abs(nis[k]) > gate
+        if fired:
+            degraded[k] = True
+            if gate_action == "inflate":
+                Rk = nu * nu / (gate * gate) - P  # > R here: makes |nu| / sqrt(P + Rk) equal to the gate
+        S = P + Rk
+        if S > 0.0 and not (fired and gate_action == "hold"):  # S = 0 (P = R = 0): nothing to weigh, keep the state
+            G = P / S
+            x += G * (zk - x)
+            P *= 1.0 - G
         tp = tk
         xs[k], Ps[k] = x, P
-    return KFResult(np.asarray(t_meas, float), xs, Ps)
+    return KFResult(np.asarray(t_meas, float), xs, Ps, nis, degraded)
 
 
 # ---------------------------------------------------------------------------------------------

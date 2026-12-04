@@ -37,6 +37,83 @@ def composition_factor(mass_frac, sens: dict | None = None):
     return raw / raw[0]
 
 
+# ---------------------------------------------------------------------------------------------
+# Round 4: Knudsen effusion chamber response, gauge non-linearity, orifice transmission
+# ---------------------------------------------------------------------------------------------
+def _check_mass_frac(mass_frac):
+    mf = np.atleast_2d(np.asarray(mass_frac, float))
+    if mf.shape[1] != len(SPECIES) or not np.all(np.isfinite(mf)) or np.any(mf < 0.0) or np.any(mf.sum(axis=1) <= 0.0):
+        raise ValueError(f"mass_frac must be finite, >= 0, with {len(SPECIES)} columns and a positive sum per row")
+    return mf
+
+
+def effusion_gain(mass_frac, gamma=0.0, sens: dict | None = None):
+    """Gauge reading per unit ambient mass density, relative to pure N2, for a ram-fed Knudsen chamber.
+
+    Each species enters with the ram flux Phi_j = rho_j v / m_j and leaves by thermal effusion at a rate
+    proportional to n_j / sqrt(m_j), so the chamber number density is n_j ∝ Phi_j sqrt(m_j) ∝ rho_j / sqrt(m_j).
+    A fraction gamma of the atomic oxygen recombines on the wall and is read as O2 (mass conserved). The reading
+    is sum_j s_j n_j with per-particle sensitivities s_j (SENSITIVITY by default); pure N2 gives exactly 1.
+
+    This differs from composition_factor, which weights the sensitivities by mass fraction and so leaves out the
+    1 / sqrt(m_j) effusion term. gamma: scalar or one value per row, each in [0, 1].
+    DbC (daemon zone): fail fast on hostile inputs.
+    """
+    from .atmosphere import SPECIES_MASS
+
+    sens = SENSITIVITY if sens is None else sens
+    mf = _check_mass_frac(mass_frac)
+    g = np.asarray(gamma, float)
+    if g.ndim > 1 or (g.ndim == 1 and len(g) != len(mf)) or not np.all(np.isfinite(g)) or np.any((g < 0) | (g > 1)):
+        raise ValueError("gamma must be a scalar or one value per row, finite and within [0, 1]")
+    s = np.array([sens[k] for k in SPECIES])
+    m = np.array([SPECIES_MASS[k] for k in SPECIES]) / SPECIES_MASS["N2"]
+    frac = mf / mf.sum(axis=1, keepdims=True)
+    resp = frac / np.sqrt(m) * s
+    i_o, i_o2 = SPECIES.index("O"), SPECIES.index("O2")
+    oxy = frac[:, i_o]
+    resp[:, i_o] = oxy / np.sqrt(m[i_o]) * s[i_o] * (1.0 - g) + oxy / np.sqrt(m[i_o2]) * s[i_o2] * g
+    return resp.sum(axis=1)
+
+
+def effusion_composition_factor(mass_frac, gamma=0.0, sens: dict | None = None):
+    """Drop-in for composition_factor with the effusion model: effusion_gain normalised to 1 at the first sample."""
+    raw = effusion_gain(mass_frac, gamma, sens)
+    return raw / raw[0]
+
+
+def nonlinear_response(x, rho_ref: float, n: float):
+    """Cold-cathode style non-linearity: reading = rho_ref (x / rho_ref)^n, exact at x = rho_ref. n = 1 returns x.
+
+    DbC (daemon zone): rho_ref finite > 0, n finite > 0, x finite >= 0.
+    """
+    for name, v in (("rho_ref", rho_ref), ("n", n)):
+        if isinstance(v, bool) or not isinstance(v, (int, float, np.integer, np.floating)) or not (
+                math.isfinite(v) and v > 0.0):
+            raise ValueError(f"{name} must be a finite number > 0, got {v!r}")
+    x = np.asarray(x, float)
+    if not np.all(np.isfinite(x)) or np.any(x < 0.0):
+        raise ValueError("x must be finite and >= 0")
+    if n == 1.0:
+        return x
+    return rho_ref * (x / rho_ref) ** n
+
+
+def orifice_transmission(theta, l_over_d: float = 0.0):
+    """Hyperthermal ram transmission of the gauge orifice at angle of attack theta (rad), relative to theta = 0:
+    T = cos(theta) * max(0, 1 - (L/D) |tan theta|). L/D = 0 is a thin orifice (pure cosine).
+
+    DbC (daemon zone): theta finite within (-pi/2, pi/2), l_over_d finite >= 0.
+    """
+    if isinstance(l_over_d, bool) or not isinstance(l_over_d, (int, float, np.integer, np.floating)) or not (
+            math.isfinite(l_over_d) and l_over_d >= 0.0):
+        raise ValueError(f"l_over_d must be a finite number >= 0, got {l_over_d!r}")
+    th = np.abs(np.asarray(theta, float))
+    if not np.all(np.isfinite(th)) or np.any(th >= math.pi / 2):
+        raise ValueError("theta must be finite and within (-pi/2, pi/2) rad")
+    return np.cos(th) * np.maximum(0.0, 1.0 - l_over_d * np.tan(th))
+
+
 def measure(rho_true, K, g, rng, noise: bool = True, rel=NOISE_REL, floor=NOISE_FLOOR, b=None):
     """rho_meas = K g rho_true + b + n,  n ~ N(0, (rel*rho_true + floor)^2).
 

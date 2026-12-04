@@ -99,7 +99,7 @@ def _truth_kernel(truth):
 def run_cell(h_km, grade, eps_B=0.0, n_orb=1, days=14.0, use_cache=True, mc_draws=MC_DRAWS,
              composition=True, gauge_seed=GAUGE_SEED, keep_series=False, k_path=None, noise_seed=None,
              pod_seed=None, estimator="inv", beta=None, variant="A", zero_noise=True, n_zero=1, zr_mode="interp",
-             tau_model=None):
+             tau_model=None, nis_gate=None, gate_action="flag"):
     """One scenario cell: truth -> gauge -> POD -> anchor -> KF -> metrics.
 
     estimator="inv" (default, round 2): KF state y = 1/K_eff, measurement z_inv = I_pod/I_gauge,
@@ -115,6 +115,10 @@ def run_cell(h_km, grade, eps_B=0.0, n_orb=1, days=14.0, use_cache=True, mc_draw
     indicator with the ASSUMED lag tau_model (None = gauge.TAU_B, matched to truth). 30 s bins with fewer than
     gauge.MIN_VALID valid samples are gaps (NaN) and are excluded from every metric. n_zero=1, zr_mode="interp"
     reproduces round 3 bit for bit.
+
+    Round 4: nis_gate / gate_action switch on the innovation gate of the scalar filter (filter.run); arcs whose
+    normalised innovation exceeds the gate are flagged and the 30 s bins after them are tagged degraded.
+    nis_gate=None is the ungated cell (no new output keys). Not available with variant "C" (2-state filter).
     """
     from scipy.integrate import simpson
 
@@ -123,6 +127,8 @@ def run_cell(h_km, grade, eps_B=0.0, n_orb=1, days=14.0, use_cache=True, mc_draw
 
     if zr_mode not in gauge_modes():
         raise ValueError(f"zr_mode must be one of {gauge_modes()}, got {zr_mode!r}")
+    if nis_gate is not None and beta is not None and variant == "C":
+        raise ValueError("nis_gate is not available with variant 'C' (the 2-state filter has no innovation gate)")
     truth = build_truth(h_km, days=days, use_cache=use_cache)
     t1, rho1 = truth.t1, truth.rho1
     rng_g = np.random.default_rng(gauge_seed)
@@ -167,7 +173,7 @@ def run_cell(h_km, grade, eps_B=0.0, n_orb=1, days=14.0, use_cache=True, mc_draw
         res2 = kf.run2(a["t_end"], a["z_inv"], q_reg, R)
         res_kf = kf.KFResult(res2.t, res2.x[:, 0], res2.P[:, 0, 0])
     else:
-        res_kf = kf.run(a["t_end"], a[zkey], R)
+        res_kf = kf.run(a["t_end"], a[zkey], R, nis_gate=nis_gate, gate_action=gate_action)
 
     # truth K_eff per arc: kernel-weighted K*g over the arc, times (1+eps_B)
     w1 = _truth_kernel(truth)
@@ -213,6 +219,11 @@ def run_cell(h_km, grade, eps_B=0.0, n_orb=1, days=14.0, use_cache=True, mc_draw
         "acc_uncal": acc_uncal,
         "ksig_final_rel": float(np.sqrt(res_kf.P[-1]) / res_kf.x[-1]),
     }
+    if nis_gate is not None:
+        degraded_b = res_kf.degraded_at(tb)
+        out.update({"nis_gate": float(nis_gate), "gate_action": gate_action,
+                    "n_gated": int(np.sum(res_kf.degraded)), "max_abs_nis": float(np.max(np.abs(res_kf.nis))),
+                    "degraded_bin_frac": float(np.mean(degraded_b[valid]))})
     if off is not None:
         out.update(_offset_metrics(t1, tb, e_rho, rho_b, t_from, off, beta, variant, meas1, dens1, skip, valid))
         if variant == "B":
@@ -235,6 +246,8 @@ def run_cell(h_km, grade, eps_B=0.0, n_orb=1, days=14.0, use_cache=True, mc_draw
                          "rho_cal": rho_cal, "meas_b": meas_b, "t_arc": a["t_end"], "z": a["z"], "z_inv": a["z_inv"],
                          "keff_true": keff_true, "gbar": gbar,
                          "khat": 1.0 / res_kf.x if inv else res_kf.x, "ksig": np.sqrt(res_kf.P)}
+        if nis_gate is not None:
+            out["series"].update({"nis": res_kf.nis, "degraded": res_kf.degraded, "degraded_b": degraded_b})
         if off is not None:
             out["series"].update({"t1": t1, "rho1": rho1, "meas1": meas1, "b1": off["b1"], "nu1": off["nu1"],
                                   "s1": off["s1"]})

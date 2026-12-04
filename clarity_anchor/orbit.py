@@ -34,6 +34,26 @@ def b_true(h_m: float) -> float:
     return cd_of_h(h_m) * AREA / MASS
 
 
+def drag_area_factor(theta, side_ratio: float = 1.0):
+    """Round 4: drag area of the host relative to its front face, A(theta) / A_front = cos|theta| + r_s |sin theta|.
+
+    theta (rad) is the angle of attack (pitch or yaw away from ram) and r_s = side_ratio is the side-face area over
+    the front-face area. theta = 0 gives exactly 1. DbC (daemon zone): fail fast on hostile inputs.
+    """
+    if isinstance(side_ratio, bool) or not isinstance(side_ratio, (int, float, np.integer, np.floating)) or not (
+            math.isfinite(side_ratio) and side_ratio >= 0.0):
+        raise ValueError(f"side_ratio must be a finite number >= 0, got {side_ratio!r}")
+    th = np.abs(np.asarray(theta, float))
+    if not np.all(np.isfinite(th)) or np.any(th > math.pi / 2):
+        raise ValueError("theta must be finite and within [-pi/2, pi/2] rad")
+    return np.cos(th) + side_ratio * np.sin(th)
+
+
+def b_of_attitude(h_m: float, theta, side_ratio: float = 1.0):
+    """Round 4: attitude-dependent ballistic coefficient B(theta) = b_true(h) * drag_area_factor(theta, r_s)."""
+    return b_true(h_m) * drag_area_factor(theta, side_ratio)
+
+
 def srp_coef(cr: float = C_R) -> float:
     """|a_srp| in sunlight = P_sun * C_R * A/m."""
     return P_SUN * cr * AREA / MASS

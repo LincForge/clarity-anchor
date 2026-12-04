@@ -40,9 +40,18 @@ def kernel(r, v, omega=orbit.OMEGA_E):
 
 
 def compute(t1, rho_meas1, tp, rp, vp, arc_len_s, B_model, cr_model, j2=orbit.J2, srp=True,
-            omega=orbit.OMEGA_E):
-    """Anchor observables for all whole arcs. t1: 1 Hz gauge times (must cover the POD span)."""
+            omega=orbit.OMEGA_E, area_factor1=None):
+    """Anchor observables for all whole arcs. t1: 1 Hz gauge times (must cover the POD span).
+
+    area_factor1 (round 4): the host's drag area relative to the area in B_model at each gauge time, from the
+    measured attitude (orbit.drag_area_factor). The drag power is 1/2 B(theta) rho w, so the gauge integral
+    becomes ∫ rho_meas f w dt. None (default) is the fixed-area anchor of rounds 1-3, bit for bit.
+    """
     t1 = np.asarray(t1, float)
+    if area_factor1 is not None:
+        area_factor1 = np.asarray(area_factor1, float)
+        if area_factor1.shape != t1.shape or not np.all(np.isfinite(area_factor1)) or np.any(area_factor1 <= 0.0):
+            raise ValueError("area_factor1 must be finite, > 0 and the same length as t1")
     arcs = arc_indices(tp, arc_len_s)
     E = orbit.energy(rp, vp, j2=j2)
     dE = E[arcs[:, 1]] - E[arcs[:, 0]]
@@ -56,6 +65,8 @@ def compute(t1, rho_meas1, tp, rp, vp, arc_len_s, B_model, cr_model, j2=orbit.J2
     w = kernel(r1, v1, omega)
     pw_srp = np.sum(srp_model_accel(tq, r1, cr_model) * v1, axis=1) if srp else np.zeros(len(tq))
     f_g = rho_meas1[i0 : i1 + 1] * w
+    if area_factor1 is not None:
+        f_g = f_g * area_factor1[i0 : i1 + 1]
     dt1 = t1[1] - t1[0]
     L = int(round((tp[arcs[0, 1]] - tp[arcs[0, 0]]) / dt1))
     idx = (np.arange(len(arcs)) * L)[:, None] + np.arange(L + 1)[None, :]
