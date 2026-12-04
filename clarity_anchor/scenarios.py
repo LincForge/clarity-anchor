@@ -30,19 +30,24 @@ class Truth:
     frac1: np.ndarray  # species mass fractions at 1 Hz (N,5)
 
 
-def _field_from(t, s, T_orb):
+def _field_from(t, s, T_orb, f107: float = atm.F107, f107a: float | None = None, ap: float = atm.AP):
     step = max(1, int(round(DT_TAB / (t[1] - t[0]))))
-    return atm.TruthField.from_reference(t[::step], s[::step, :3], T_orb=T_orb, seed=1)
+    return atm.TruthField.from_reference(t[::step], s[::step, :3], T_orb=T_orb, seed=1,
+                                         f107=f107, f107a=f107a, ap=ap)
 
 
 def build_truth(h_km: float, days: float = 14.0, iterations: int = 2, use_cache: bool = True,
-                srp: bool = True, dt: float = DT_TRUTH) -> Truth:
+                srp: bool = True, dt: float = DT_TRUTH,
+                f107: float = atm.F107, f107a: float | None = None, ap: float = atm.AP) -> Truth:
     """Propagate the truth orbit with a self-consistent tabulated MSIS field.
 
     pass 0: drag-free reference -> field_0; pass k: drag with field_{k-1} -> traj_k -> field_k.
     The final truth is propagated with field_n whose reference is traj_n (converged to << H).
     """
-    path = CACHE / f"truth_h{int(h_km)}_d{days:g}_srp{int(srp)}_dt{dt:g}.npz"
+    default_sw = (f107 == atm.F107 and f107a is None and ap == atm.AP)
+    fa = f107 if f107a is None else f107a
+    sw_tag = "" if default_sw else f"_f{f107:g}_fa{fa:g}_ap{ap:g}"
+    path = CACHE / f"truth_h{int(h_km)}_d{days:g}_srp{int(srp)}_dt{dt:g}{sw_tag}.npz"
     h = h_km * 1e3
     T_orb = orbit.kepler_period(h)
     B = orbit.b_true(h)
@@ -56,11 +61,11 @@ def build_truth(h_km: float, days: float = 14.0, iterations: int = 2, use_cache:
         off = float(z["off"])
     else:
         t, s = orbit.propagate(s0, t_end, dt, orbit.ForceModel(B=0.0, srp=srp))
-        field = _field_from(t, s, T_orb)
+        field = _field_from(t, s, T_orb, f107=f107, f107a=f107a, ap=ap)
         for _ in range(iterations):
             fm = orbit.ForceModel(B=B, density=field.density_scalar, srp=srp)
             t, s = orbit.propagate(s0, t_end, dt, fm)
-            field = _field_from(t, s, T_orb)
+            field = _field_from(t, s, T_orb, f107=f107, f107a=f107a, ap=ap)
         fm = orbit.ForceModel(B=B, density=field.density_scalar, srp=srp)
         t, s = orbit.propagate(s0, t_end, dt, fm)
         stp = max(1, int(round(DT_TAB / dt)))
@@ -99,7 +104,10 @@ def _truth_kernel(truth):
 def run_cell(h_km, grade, eps_B=0.0, n_orb=1, days=14.0, use_cache=True, mc_draws=MC_DRAWS,
              composition=True, gauge_seed=GAUGE_SEED, keep_series=False, k_path=None, noise_seed=None,
              pod_seed=None, estimator="inv", beta=None, variant="A", zero_noise=True, n_zero=1, zr_mode="interp",
-             tau_model=None, nis_gate=None, gate_action="flag"):
+             tau_model=None, nis_gate=None, gate_action="flag",
+             use_effusion: bool = False, recomb_gamma=0.0,
+             pumping_C_o=None, pumping_S_g=0.0, pumping_noble_ratio: float = 1.0,
+             f107: float = atm.F107, f107a: float | None = None, ap: float = atm.AP):
     """One scenario cell: truth -> gauge -> POD -> anchor -> KF -> metrics.
 
     estimator="inv" (default, round 2): KF state y = 1/K_eff, measurement z_inv = I_pod/I_gauge,
@@ -119,6 +127,11 @@ def run_cell(h_km, grade, eps_B=0.0, n_orb=1, days=14.0, use_cache=True, mc_draw
     Round 4: nis_gate / gate_action switch on the innovation gate of the scalar filter (filter.run); arcs whose
     normalised innovation exceeds the gate are flagged and the 30 s bins after them are tagged degraded.
     nis_gate=None is the ungated cell (no new output keys). Not available with variant "C" (2-state filter).
+
+    v2 (opt-in, preserves rounds 1-4 bit for bit when defaults are kept):
+    use_effusion=True wires gauge.effusion_composition_factor (1/sqrt(m_j) Knudsen chamber physics) with wall
+    recombination fraction recomb_gamma and optional orifice conductance pumping_C_o (L/s) + gauge pumping speed
+    pumping_S_g (L/s, scalar, dict, or 1-D series). f107/f107a/ap set NRLMSIS 2.0 solar/geomagnetic drivers.
     """
     from scipy.integrate import simpson
 
@@ -129,7 +142,8 @@ def run_cell(h_km, grade, eps_B=0.0, n_orb=1, days=14.0, use_cache=True, mc_draw
         raise ValueError(f"zr_mode must be one of {gauge_modes()}, got {zr_mode!r}")
     if nis_gate is not None and beta is not None and variant == "C":
         raise ValueError("nis_gate is not available with variant 'C' (the 2-state filter has no innovation gate)")
-    truth = build_truth(h_km, days=days, use_cache=use_cache)
+    v2_active = (use_effusion or pumping_C_o is not None or f107 != atm.F107 or f107a is not None or ap != atm.AP)
+    truth = build_truth(h_km, days=days, use_cache=use_cache, f107=f107, f107a=f107a, ap=ap)
     t1, rho1 = truth.t1, truth.rho1
     rng_g = np.random.default_rng(gauge_seed)
     if k_path is None:
@@ -140,7 +154,25 @@ def run_cell(h_km, grade, eps_B=0.0, n_orb=1, days=14.0, use_cache=True, mc_draw
         K0 = float(K1[0])
     if noise_seed is not None:
         rng_g = np.random.default_rng(noise_seed)
-    g1 = gauge.composition_factor(truth.frac1) if composition else np.ones_like(t1)
+    raw_gain = None
+    pumping_dep_mean = None
+    if composition:
+        if use_effusion:
+            raw_gain = gauge.effusion_gain(truth.frac1, gamma=recomb_gamma,
+                                           C_o=pumping_C_o, S_g=pumping_S_g, noble_ratio=pumping_noble_ratio)
+            g1 = raw_gain / raw_gain[0]
+            if pumping_C_o is not None:
+                raw_nopump = gauge.effusion_gain(truth.frac1, gamma=recomb_gamma)
+                pumping_dep_mean = float(np.mean(raw_gain / raw_nopump))
+        else:
+            if pumping_C_o is not None:
+                raise ValueError("pumping_C_o requires use_effusion=True")
+            g1 = gauge.composition_factor(truth.frac1)
+            if v2_active:
+                s_vec = np.array([gauge.SENSITIVITY[k] for k in atm.SPECIES])
+                raw_gain = (truth.frac1 @ s_vec) / truth.frac1.sum(axis=1)
+    else:
+        g1 = np.ones_like(t1)
     off = None
     if beta is not None:
         if variant not in VARIANTS:
@@ -219,6 +251,22 @@ def run_cell(h_km, grade, eps_B=0.0, n_orb=1, days=14.0, use_cache=True, mc_draw
         "acc_uncal": acc_uncal,
         "ksig_final_rel": float(np.sqrt(res_kf.P[-1]) / res_kf.x[-1]),
     }
+    if v2_active:
+        out.update({
+            "use_effusion": bool(use_effusion),
+            "recomb_gamma": float(np.mean(recomb_gamma)) if np.ndim(recomb_gamma) > 0 else float(recomb_gamma),
+            "f107": float(f107),
+            "f107a": float(f107 if f107a is None else f107a),
+            "ap": float(ap),
+        })
+        if raw_gain is not None:
+            out.update({
+                "raw_gain_mean": float(np.mean(raw_gain)),
+                "raw_gain_min": float(np.min(raw_gain)),
+                "raw_gain_max": float(np.max(raw_gain)),
+            })
+        if pumping_dep_mean is not None:
+            out["pumping_depression_mean"] = pumping_dep_mean
     if nis_gate is not None:
         degraded_b = res_kf.degraded_at(tb)
         out.update({"nis_gate": float(nis_gate), "gate_action": gate_action,

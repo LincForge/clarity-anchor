@@ -86,15 +86,31 @@ def eci_to_geodetic(t, r):
     return np.degrees(lat), lon, alt
 
 
-def msis_eval(t, r):
+def _check_space_weather(f107: float, f107a: float | None, ap: float) -> tuple[float, float, float]:
+    """DbC (daemon zone): validate F10.7, F10.7a (> 0, finite) and Ap (>= 0, finite)."""
+    if isinstance(f107, bool) or not isinstance(f107, (int, float, np.integer, np.floating)) or not (
+            math.isfinite(f107) and f107 > 0.0):
+        raise ValueError(f"f107 must be a finite number > 0, got {f107!r}")
+    fa = float(f107) if f107a is None else f107a
+    if isinstance(fa, bool) or not isinstance(fa, (int, float, np.integer, np.floating)) or not (
+            math.isfinite(fa) and fa > 0.0):
+        raise ValueError(f"f107a must be a finite number > 0, got {fa!r}")
+    if isinstance(ap, bool) or not isinstance(ap, (int, float, np.integer, np.floating)) or not (
+            math.isfinite(ap) and ap >= 0.0):
+        raise ValueError(f"ap must be a finite number >= 0, got {ap!r}")
+    return float(f107), float(fa), float(ap)
+
+
+def msis_eval(t, r, f107: float = F107, f107a: float | None = None, ap: float = AP):
     """NRLMSIS 2.0 at ECI positions. Returns total mass density (kg/m^3) and species number densities (m^-3)."""
+    f107, fa, ap = _check_space_weather(f107, f107a, ap)
     t = np.atleast_1d(np.asarray(t, float))
     lat, lon, alt = eci_to_geodetic(t, r)
     n = len(t)
     dates = np.datetime64(orbit.EPOCH_ISO) + np.round(t * 1e3).astype("timedelta64[ms]")
     out = pymsis.calculate(dates, lon, lat, alt / 1e3,
-                           f107s=np.full(n, F107), f107as=np.full(n, F107A),
-                           aps=np.full((n, 7), AP), version=2.0)
+                           f107s=np.full(n, f107), f107as=np.full(n, fa),
+                           aps=np.full((n, 7), ap), version=2.0)
     out = np.asarray(out).reshape(n, -1)
     rho = out[:, pymsis.Variable.MASS_DENSITY]
     species = {k: np.nan_to_num(out[:, _MSIS_COL[k]]) for k in SPECIES}
@@ -114,13 +130,14 @@ class TruthField:
     phi2: float
 
     @classmethod
-    def from_reference(cls, t, r, T_orb: float, seed: int = 1):
+    def from_reference(cls, t, r, T_orb: float, seed: int = 1,
+                       f107: float = F107, f107a: float | None = None, ap: float = AP):
         t = np.asarray(t, float)
         dt = float(t[1] - t[0])
         assert np.allclose(np.diff(t), dt), "reference grid must be uniform"
         rn = np.linalg.norm(r, axis=1)
-        rho0, sp = msis_eval(t, r)
-        rho1, _ = msis_eval(t, r * ((rn + 1000.0) / rn)[:, None])
+        rho0, sp = msis_eval(t, r, f107=f107, f107a=f107a, ap=ap)
+        rho1, _ = msis_eval(t, r * ((rn + 1000.0) / rn)[:, None], f107=f107, f107a=f107a, ap=ap)
         H = 1000.0 / np.log(rho0 / rho1)
         md = np.stack([sp[k] * SPECIES_MASS[k] for k in SPECIES], axis=1)
         frac = md / md.sum(axis=1, keepdims=True)

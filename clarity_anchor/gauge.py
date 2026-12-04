@@ -47,13 +47,111 @@ def _check_mass_frac(mass_frac):
     return mf
 
 
-def effusion_gain(mass_frac, gamma=0.0, sens: dict | None = None):
+KB = 1.380649e-23  # J/K (Boltzmann constant)
+T_WALL_DEFAULT = 300.0  # K (default Knudsen chamber wall temperature)
+
+
+def _check_positive_scalar(name: str, v) -> float:
+    if isinstance(v, bool) or not isinstance(v, (int, float, np.integer, np.floating)) or not (
+            math.isfinite(v) and v > 0.0):
+        raise ValueError(f"{name} must be a finite number > 0, got {v!r}")
+    return float(v)
+
+
+def _check_nonneg_scalar(name: str, v) -> float:
+    if isinstance(v, bool) or not isinstance(v, (int, float, np.integer, np.floating)) or not (
+            math.isfinite(v) and v >= 0.0):
+        raise ValueError(f"{name} must be a finite number >= 0, got {v!r}")
+    return float(v)
+
+
+def orifice_conductance_l_s(d_mm: float, species: str = "N2", T_wall: float = T_WALL_DEFAULT,
+                            clausing: float = 1.0) -> float:
+    """Free-molecular conductance C_o = (1/4) A_o v_bar W in L/s for a circular orifice of diameter d_mm.
+
+    DbC (daemon zone): d_mm > 0, T_wall > 0, 0 < clausing <= 1, species in SPECIES.
+    """
+    from .atmosphere import SPECIES_MASS
+
+    d_mm = _check_positive_scalar("d_mm", d_mm)
+    T_wall = _check_positive_scalar("T_wall", T_wall)
+    clausing = _check_positive_scalar("clausing", clausing)
+    if clausing > 1.0:
+        raise ValueError(f"clausing must be in (0, 1], got {clausing!r}")
+    if species not in SPECIES_MASS:
+        raise ValueError(f"species must be one of {SPECIES}, got {species!r}")
+    A_m2 = 0.25 * math.pi * (d_mm * 1e-3) ** 2
+    v_bar = math.sqrt(8.0 * KB * T_wall / (math.pi * SPECIES_MASS[species]))
+    return 0.25 * A_m2 * v_bar * clausing * 1e3
+
+
+def pumping_depression(C_o, S_g, noble_ratio: float = 1.0) -> np.ndarray:
+    """Species pumping depression factor D_j = C_{o,j} / (C_{o,j} + S_{g,j}) for SPECIES.
+
+    C_o: positive finite scalar N2 conductance in L/s (scaled by sqrt(m_N2/m_j) per species),
+         or a mapping {species: C_o_j} covering all SPECIES.
+    S_g: non-negative finite scalar active-gas pumping speed (L/s), 1-D array S_g(t) of pumping
+         speeds over time, or mapping {species: S_g_j} covering all SPECIES.
+    noble_ratio: multiplier applied to S_g for noble/light gases (He, H) when S_g is scalar/1-D.
+
+    Returns shape (5,) for scalar/dict S_g, or (N, 5) for 1-D array S_g.
+    DbC (daemon zone): fail fast on non-finite, negative, zero C_o, bool, or missing species.
+    """
+    from .atmosphere import SPECIES_MASS
+
+    noble_ratio = _check_nonneg_scalar("noble_ratio", noble_ratio)
+    m_rel = np.array([SPECIES_MASS[k] / SPECIES_MASS["N2"] for k in SPECIES], dtype=float)
+
+    if isinstance(C_o, dict):
+        if any(k not in C_o for k in SPECIES):
+            raise ValueError(f"C_o dict must contain all species {SPECIES}")
+        c_vec = np.array([_check_positive_scalar(f"C_o[{k}]", C_o[k]) for k in SPECIES], dtype=float)
+    else:
+        c_n2 = _check_positive_scalar("C_o", C_o)
+        c_vec = c_n2 / np.sqrt(m_rel)
+
+    if isinstance(S_g, dict):
+        if any(k not in S_g for k in SPECIES):
+            raise ValueError(f"S_g dict must contain all species {SPECIES}")
+        s_vec = np.array([_check_nonneg_scalar(f"S_g[{k}]", S_g[k]) for k in SPECIES], dtype=float)
+        return c_vec / (c_vec + s_vec)
+
+    if isinstance(S_g, bool):
+        raise ValueError(f"S_g must be a finite number >= 0, got {S_g!r}")
+    s_arr = np.asarray(S_g, dtype=float)
+    if s_arr.ndim > 1 or not np.all(np.isfinite(s_arr)) or np.any(s_arr < 0.0):
+        raise ValueError("S_g must be finite and >= 0 (scalar, 1-D array, or species dict)")
+
+    mult = np.array([noble_ratio if k in ("He", "H") else 1.0 for k in SPECIES], dtype=float)
+    if s_arr.ndim == 0:
+        s_vec = float(s_arr) * mult
+        return c_vec / (c_vec + s_vec)
+    # 1-D time series (N,) -> (N, 5)
+    s_mat = s_arr[:, None] * mult[None, :]
+    return c_vec[None, :] / (c_vec[None, :] + s_mat)
+
+
+def _has_nonzero_pumping(S_g) -> bool:
+    if isinstance(S_g, dict):
+        return any(float(v) != 0.0 for v in S_g.values())
+    if isinstance(S_g, bool):
+        raise ValueError(f"S_g must be a finite number >= 0, got {S_g!r}")
+    arr = np.asarray(S_g, dtype=float)
+    if not np.all(np.isfinite(arr)) or np.any(arr < 0.0):
+        raise ValueError("S_g must be finite and >= 0")
+    return bool(np.any(arr > 0.0))
+
+
+def effusion_gain(mass_frac, gamma=0.0, sens: dict | None = None, C_o=None, S_g=0.0, noble_ratio: float = 1.0):
     """Gauge reading per unit ambient mass density, relative to pure N2, for a ram-fed Knudsen chamber.
 
     Each species enters with the ram flux Phi_j = rho_j v / m_j and leaves by thermal effusion at a rate
     proportional to n_j / sqrt(m_j), so the chamber number density is n_j ∝ Phi_j sqrt(m_j) ∝ rho_j / sqrt(m_j).
-    A fraction gamma of the atomic oxygen recombines on the wall and is read as O2 (mass conserved). The reading
-    is sum_j s_j n_j with per-particle sensitivities s_j (SENSITIVITY by default); pure N2 gives exactly 1.
+    A fraction gamma of the atomic oxygen recombines on the wall and is read as O2 (mass conserved).
+    When orifice conductance C_o (L/s) and gauge pumping speed S_g (L/s) are provided, each species channel
+    is further attenuated by its pumping depression factor D_j = C_{o,j} / (C_{o,j} + S_{g,j}).
+    The reading is sum_j s_j D_j n_j with per-particle sensitivities s_j (SENSITIVITY by default); pure N2
+    with S_g = 0 gives exactly 1.
 
     This differs from composition_factor, which weights the sensitivities by mass fraction and so leaves out the
     1 / sqrt(m_j) effusion term. gamma: scalar or one value per row, each in [0, 1].
@@ -69,16 +167,32 @@ def effusion_gain(mass_frac, gamma=0.0, sens: dict | None = None):
     s = np.array([sens[k] for k in SPECIES])
     m = np.array([SPECIES_MASS[k] for k in SPECIES]) / SPECIES_MASS["N2"]
     frac = mf / mf.sum(axis=1, keepdims=True)
-    resp = frac / np.sqrt(m) * s
+    if C_o is None:
+        if _has_nonzero_pumping(S_g):
+            raise ValueError("C_o must be provided when S_g is non-zero")
+        D = np.ones((1, len(SPECIES)), dtype=float)
+    else:
+        dep = pumping_depression(C_o, S_g, noble_ratio=noble_ratio)
+        if dep.ndim == 1:
+            D = dep[None, :]
+        else:
+            if len(dep) != len(mf):
+                raise ValueError(f"S_g time series length ({len(dep)}) must match mass_frac rows ({len(mf)})")
+            D = dep
+    resp = frac / np.sqrt(m) * s * D
     i_o, i_o2 = SPECIES.index("O"), SPECIES.index("O2")
     oxy = frac[:, i_o]
-    resp[:, i_o] = oxy / np.sqrt(m[i_o]) * s[i_o] * (1.0 - g) + oxy / np.sqrt(m[i_o2]) * s[i_o2] * g
+    resp[:, i_o] = (
+        oxy / np.sqrt(m[i_o]) * s[i_o] * D[:, i_o] * (1.0 - g)
+        + oxy / np.sqrt(m[i_o2]) * s[i_o2] * D[:, i_o2] * g
+    )
     return resp.sum(axis=1)
 
 
-def effusion_composition_factor(mass_frac, gamma=0.0, sens: dict | None = None):
+def effusion_composition_factor(mass_frac, gamma=0.0, sens: dict | None = None,
+                                C_o=None, S_g=0.0, noble_ratio: float = 1.0):
     """Drop-in for composition_factor with the effusion model: effusion_gain normalised to 1 at the first sample."""
-    raw = effusion_gain(mass_frac, gamma, sens)
+    raw = effusion_gain(mass_frac, gamma, sens, C_o=C_o, S_g=S_g, noble_ratio=noble_ratio)
     return raw / raw[0]
 
 
