@@ -38,6 +38,7 @@ SIGMA_THETA_MAX = math.radians(30.0)
 QUAD_NODES = 2001  # 1-D quadrature nodes over +-QUAD_SPAN sigma (the |sin| kink needs a dense uniform grid)
 QUAD_SPAN = 7.0
 COVERAGE_K = 3.0  # worst-case coverage factor on each random term
+MIN_LOG_DROP = 1e-6  # outgassing fit: the burst must fall by > this in ln(excess) across the fit window
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -246,8 +247,10 @@ def fit_outgassing_transient(t, excess) -> OutgassingFit:
     design = np.column_stack([np.ones(n), x])
     coef, *_ = np.linalg.lstsq(design, y, rcond=None)
     ln_a0, slope = float(coef[0]), float(coef[1])
-    if not slope < 0.0:
-        raise ValueError(f"excess does not decay (slope {slope!r} >= 0): no outgassing transient to subtract")
+    # A flat excess fits a slope of +-1e-18 from rounding alone (platform-dependent), which would give tau ~ 1e18 s.
+    # Require the fitted burst to fall by at least MIN_LOG_DROP in ln across the fit window.
+    if not -slope * float(np.ptp(x)) > MIN_LOG_DROP:
+        raise ValueError(f"excess does not decay (slope {slope!r} over {np.ptp(x)!r} s): no outgassing transient")
     resid = y - design @ coef
     s2 = float(resid @ resid) / (n - 2) if n > 2 else 0.0
     cov = s2 * np.linalg.inv(design.T @ design)

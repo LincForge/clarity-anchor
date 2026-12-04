@@ -176,6 +176,15 @@ def test_contract_fit_refuses_without_a_decaying_transient(excess):
         vb.fit_outgassing_transient(np.arange(float(excess.size)) * 10.0, excess)
 
 
+def test_contract_fit_rejects_a_flat_excess_with_rounding_level_slope():
+    """[contract] a flat excess must not pass as a decay because lstsq returns a -1e-18 slope (seen on Linux CI)."""
+    t = np.arange(0.0, 50.0, 10.0)
+    for e in (np.full(5, 0.3), 0.3 * np.exp(-t * 1e-17), 0.3 * np.exp(-t * 1e-12)):
+        with pytest.raises(ValueError, match="does not decay"):
+            vb.fit_outgassing_transient(t, e)
+    assert vb.fit_outgassing_transient(t, 0.3 * np.exp(-t / 1e5)).tau == pytest.approx(1e5, rel=1e-6)
+
+
 @pytest.mark.parametrize("args", [(1.0, 0.0, 1.0, 0.02), (1.0, -5.0, 1.0, 0.02), (1.0, 30.0, 0.0, 0.02),
                                   (1.0, 30.0, 1.0, 0.0), (1.0, 30.0, 1.0, 1.5), (-1.0, 30.0, 1.0, 0.02),
                                   (float("nan"), 30.0, 1.0, 0.02), (1.0, float("inf"), 1.0, 0.02)])
