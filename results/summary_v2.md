@@ -239,3 +239,91 @@ Truth orbits are propagated with full forces (`J2+J3+J4 + C22/S22` rotating Eart
 | 600 | 5× storm | gauge-shape | 3 | cots (20 cm, 0.20 mm/s) | 1068.5% | 22.15% | **0.040% / 0.070% / 0.075%** | 0.117% | **14162×** |
 | 600 | 5× storm | gauge-shape | 3 | good (5 cm, 0.05 mm/s) | 1050.3% | 3.02% | **0.008% / 0.032% / 0.031%** | 0.029% | **34411×** |
 | 600 | 5× storm | const-$\bar{\rho}$ | 1 | good (5 cm, 0.05 mm/s) | 1224.3% | 14.32% | **29.308% / 12.424% / 31.426%** | 0.743% | **39×** |
+
+## 5. Wave 2: 64-Core MLX GPU 3D TPMC Rarefied-Gas Ray-Tracer
+
+Executed on **`Device(gpu, 0)` (`backend=mlx`)** — **`271,000,000` total rays** in **27.82 s** (**9.74 Mrays/s** aggregate; **`27.69 Mrays/s`** on the `10^8`-ray Clausing hero run), **`swap_delta = 0.00 MB`** (`2.38 → 2.38 MB`).
+
+### 5a. Knife-Edge Orifice / Short Tube Clausing Transmission vs Berman (1965) Analytical Oracle
+
+| $L/D$ | Rays | TPMC $W_{\text{MC}}$ | Berman $W_{\text{ana}}$ | $|\Delta W|$ | MC $1\sigma$ | Rate (Mrays/s) |
+|---|---|---|---|---|---|---|
+| 0.00 | 10,000,000 | 1.000000 | 1.000000 | 0.00e+00 | 0.00e+00 | analytic |
+| 0.25 | 10,000,000 | 0.801002 | 0.801271 | 2.69e-04 | 1.26e-04 | 66.6 |
+| 0.50 | 10,000,000 | 0.671794 | 0.671984 | 1.90e-04 | 1.48e-04 | 45.3 |
+| 1.00 | 100,000,000 | 0.514196 | 0.514232 | 3.59e-05 | 5.00e-05 | 27.7 |
+| 2.00 | 10,000,000 | 0.356380 | 0.356575 | 1.95e-04 | 1.51e-04 | 13.5 |
+| 3.00 | 10,000,000 | 0.275402 | 0.275457 | 5.54e-05 | 1.41e-04 | 8.2 |
+
+### 5b. 90° Orthogonal 2-Bounce Light-Trap Baffle (EUV Blocking + Molecular Conductance)
+
+| Orifice $d$ (mm) | Housing Width (mm) | Overlap (mm) | Rays | Direct EUV Hits | 1-Bounce EUV Hits | Diffuse $W$ | $C_{\text{baffle,N}_2}$ (L/s) | $C_{\text{baffle}}/C_o$ |
+|---|---|---|---|---|---|---|---|---|
+| 6 | 22 | 3.0 | 20,000,000 | **0.000%** | **0.000%** | 0.0888 | 5.11 | 1.52× |
+| 6 | 32 | 3.5 | 20,000,000 | **0.000%** | **0.000%** | 0.0747 | 9.11 | 2.71× |
+| 8 | 32 | 3.5 | 20,000,000 | **0.000%** | **0.000%** | 0.0747 | 9.11 | 1.52× |
+
+### 5c. Protruding-Snout Rotary Shutter Radial Clearance Sweep (`d = 6 mm`, `L_skirt = 4 mm`)
+
+| State | Radial Gap $g$ (mm) | $L_{\text{skirt}}/g$ | Rays | Gap $W_{\text{slit}}$ | Net Ram Leak Fraction | Oracle `< 0.1%` |
+|---|---|---|---|---|---|---|
+| OPEN | 0.10 | — | 1,000,000 | 0.0000 | **0.0000%** | PASS |
+| CLOSED | 0.05 | 80 | 10,000,000 | 0.0355 | **0.0137%** | PASS |
+| CLOSED | 0.10 | 40 | 10,000,000 | 0.0834 | **0.0646%** | PASS |
+| CLOSED | 0.20 | 20 | 10,000,000 | 0.1519 | **0.2353%** | FAIL |
+| CLOSED | 0.35 | 11 | 10,000,000 | 0.2216 | **0.6005%** | FAIL |
+| CLOSED | 0.50 | 8 | 10,000,000 | 0.2748 | **1.0640%** | FAIL |
+
+### 5d. Knudsen Sphere Wall Bounces, Ag/Pt Catalytic O→O₂ Recombination & Thermal Accommodation (`V = 65 cm³`)
+
+| Orifice $d$ (mm) | Wall Liner | $\gamma_{\text{wall}}$ | $\alpha_E$ | Mean Bounces (MC / Ana) | O→O₂ Recomb. $f_{\text{rec}}$ (MC / Ana) | Thermalization |
+|---|---|---|---|---|---|---|
+| 6 | `ALD_Al2O3` | 1e-04 | 0.30 | 274.0 / 275.5 | **2.67%** / 2.68% | 98.81% |
+| 6 | `316L_SS` | 1e-03 | 0.40 | 274.0 / 275.5 | **21.56%** / 21.60% | 99.11% |
+| 6 | `AgPt_catalytic_low` | 5e-02 | 0.50 | 274.0 / 275.5 | **93.21%** / 93.23% | 99.29% |
+| 6 | `AgPt_catalytic_nom` | 1e-01 | 0.50 | 274.0 / 275.5 | **96.48%** / 96.50% | 99.29% |
+| 6 | `AgPt_catalytic_hi` | 2e-01 | 0.50 | 274.0 / 275.5 | **98.22%** / 98.22% | 99.29% |
+| 8 | `ALD_Al2O3` | 1e-04 | 0.30 | 153.3 / 154.5 | **1.51%** / 1.52% | 97.89% |
+| 8 | `316L_SS` | 1e-03 | 0.40 | 153.3 / 154.5 | **13.33%** / 13.38% | 98.41% |
+| 8 | `AgPt_catalytic_low` | 5e-02 | 0.50 | 153.3 / 154.5 | **88.46%** / 88.54% | 98.73% |
+| 8 | `AgPt_catalytic_nom` | 1e-01 | 0.50 | 153.3 / 154.5 | **93.87%** / 93.92% | 98.73% |
+| 8 | `AgPt_catalytic_hi` | 2e-01 | 0.50 | 153.3 / 154.5 | **96.85%** / 96.87% | 98.73% |
+
+## 6. Wave 2: Real Mission Storm Validation — ESA Swarm-A May 10–12, 2024 Gannon G5 Superstorm
+
+Validated on **genuine public ESA Swarm-A flight data** (`MODA_SC_1B` SP3c orbits + `DNSAPOD_2_` published TU Delft/ESA 30 s thermospheric density + GFZ ICGEM `EGM96s 24x24`, SHA-256 verified outside git).
+- **Event:** May 10-12, 2024 Gannon G5 Geomagnetic Superstorm (`20240510, 20240511, 20240512`), mean altitude **482.6 km**
+- **Real storm dynamic range:** `4.68e-13` → **`7.51e-12 kg/m³`** (**16.0×** surge!)
+- **Real-orbit dynamic fit:** `15` contiguous `3`-orbit arcs, mean 3D position residual **`2.74 m`**, fitted Swarm-A $B_{\text{eff}} = 0.00970\text{ m}^2/\text{kg}$
+
+| Window | Condition | Accuracy (|mean|) | Precision (std) | **RMS vs Published ESA `DNSAPOD`** | `<= 15%` Oracle | NASA 20/10 |
+|---|---|---|---|---|---|---|
+| Full storm (post-arc 1, 65.8 h) | Uncalibrated gauge (`K(0) = 1.274`) | 23.55% | 2.87% | **23.73%** | FAIL | FAIL |
+| Full storm (post-arc 1, 65.8 h) | **Orbit-anchored (`dynamic_orbit.fit_arc` + `1/K` KF)** | **0.65%** | **4.54%** | **4.59%** | **PASS** | **PASS** |
+| G5 peak day (May 11, 2024) | **Orbit-anchored (`dynamic_orbit.fit_arc` + `1/K` KF)** | **2.84%** | **2.80%** | **3.99%** | **PASS** | **PASS** |
+
+## 7. Wave 2: Closed-Loop Dynamic Arc Fit, Sentman Variable $C_D$ & Real $Ap(t)$ Composition Storms
+
+### 7a. 600 km Solar Min (`F10.7 = 70`, Knudsen $\gamma = 1$, 14 Days) — Legacy Endpoint FAIL vs Dynamic Arc Fit
+
+| Configuration | Conv. | Accuracy | Precision | Per-arc `R_std` | Acc ≤20% | Prec ≤10% | Overall |
+|---|---|---|---|---|---|---|---|
+| `legacy_endpoint|good|1orb|floor1e-14` | 4.63 d | 0.72% | 10.76% | 135.12% | PASS | FAIL | FAIL |
+| `legacy_endpoint|cots|1orb|floor1e-14` | not conv. | 10.73% | 12.42% | 540.32% | PASS | FAIL | FAIL |
+| `dynamic_arc|good|3orb|fixed_cr|floor1e-14` | 0.20 d | 0.87% | 10.40% | 1.52% | PASS | FAIL | FAIL |
+| `dynamic_arc|good|3orb|fit_cr|floor1e-14` | 0.20 d | 1.47% | 10.33% | 1.52% | PASS | FAIL | FAIL |
+| `dynamic_arc|cots|3orb|fit_cr|floor1e-14` | 0.20 d | 1.23% | 10.36% | 1.81% | PASS | FAIL | FAIL |
+| `dynamic_arc|good|3orb|fit_cr|sentman|floor1e-14` | 0.20 d | 9.25% | 9.51% | 1.52% | PASS | PASS | **PASS** |
+| `dynamic_arc|good|3orb|fit_cr|uhv_7fcs_floor2e-15` | 0.20 d | 1.47% | 6.50% | 1.52% | PASS | PASS | **PASS** |
+| `dynamic_arc|cots|3orb|fit_cr|uhv_7fcs_floor2e-15` | 0.20 d | 1.22% | 6.52% | 1.80% | PASS | PASS | **PASS** |
+
+### 7b. Sentman (1961) Variable $C_D$ + Real Time-Varying $Ap(t)$ G4/G5 Composition Storm (`Ap: 15 → 265`, Good POD, 3-Orbit Dynamic Arcs, 7 Days)
+
+| Cell | $C_D$ mean (min–max) | $\bar{g}$ span | Conv. | Accuracy | Precision | Acc ≤20% | Prec ≤10% |
+|---|---|---|---|---|---|---|---|
+| `h=400|fixed_cd|scalar_storm` | 2.333 (2.333–2.333) | 0.07% | 0.19 d | 0.32% | 0.93% | PASS | PASS |
+| `h=400|sentman_cd|real_ap_storm` | 2.353 (2.348–2.360) | 1.31% | 0.19 d | 0.57% | 1.11% | PASS | PASS |
+| `h=500|fixed_cd|scalar_storm` | 2.467 (2.467–2.467) | 0.11% | 0.20 d | 0.41% | 1.04% | PASS | PASS |
+| `h=500|sentman_cd|real_ap_storm` | 2.358 (2.354–2.366) | 1.49% | 0.20 d | 4.77% | 1.17% | PASS | PASS |
+| `h=600|fixed_cd|scalar_storm` | 2.600 (2.600–2.600) | 0.30% | 0.20 d | 0.70% | 1.88% | PASS | PASS |
+| `h=600|sentman_cd|real_ap_storm` | 2.366 (2.363–2.372) | 2.72% | 0.20 d | 9.63% | 1.89% | PASS | PASS |

@@ -56,9 +56,9 @@ def _check_finite_float(name: str, v, *, positive: bool = False, nonneg: bool = 
 # ============================================================================================
 # Low-precision Astronomical Almanac ephemerides (ECI J2000, meters)
 # ============================================================================================
-def sun_position(t: float) -> tuple[float, float, float]:
-    """Geocentric Sun position in ECI (m) at t seconds past orbit.EPOCH_JD."""
-    n = (orbit.EPOCH_JD - 2451545.0) + t / 86400.0
+def sun_position(t: float, epoch_jd: float = orbit.EPOCH_JD) -> tuple[float, float, float]:
+    """Geocentric Sun position in ECI (m) at t seconds past epoch_jd."""
+    n = (epoch_jd - 2451545.0) + t / 86400.0
     L = math.radians((280.460 + 0.9856474 * n) % 360.0)
     g = math.radians((357.528 + 0.9856003 * n) % 360.0)
     lam = L + math.radians(1.915) * math.sin(g) + math.radians(0.020) * math.sin(2.0 * g)
@@ -69,9 +69,9 @@ def sun_position(t: float) -> tuple[float, float, float]:
     return (dist * math.cos(lam), dist * math.cos(eps) * sl, dist * math.sin(eps) * sl)
 
 
-def moon_position(t: float) -> tuple[float, float, float]:
-    """Geocentric Moon position in ECI (m) at t seconds past orbit.EPOCH_JD (Astronomical Almanac)."""
-    T = ((orbit.EPOCH_JD - 2451545.0) + t / 86400.0) / 36525.0
+def moon_position(t: float, epoch_jd: float = orbit.EPOCH_JD) -> tuple[float, float, float]:
+    """Geocentric Moon position in ECI (m) at t seconds past epoch_jd (Astronomical Almanac)."""
+    T = ((epoch_jd - 2451545.0) + t / 86400.0) / 36525.0
     lam = math.radians(
         218.316 + 481267.881 * T
         + 6.289 * math.sin(math.radians(134.963 + 477198.867 * T))
@@ -103,8 +103,8 @@ def moon_position(t: float) -> tuple[float, float, float]:
     return (dist * ux, dist * (ce * uy - se * uz), dist * (se * uy + ce * uz))
 
 
-def _gmst_scalar(t: float) -> float:
-    d = orbit.EPOCH_JD - 2451545.0
+def _gmst_scalar(t: float, epoch_jd: float = orbit.EPOCH_JD) -> float:
+    d = epoch_jd - 2451545.0
     th0 = math.radians((280.46061837 + 360.98564736629 * d) % 360.0)
     return th0 + OMEGA_E * t
 
@@ -175,6 +175,130 @@ def jacobi_energy(
 
 
 # ============================================================================================
+# Optional Higher-Degree Spherical Harmonic Earth Gravity (Cunningham recurrence, EGM96/EGM2008)
+# ============================================================================================
+class SphericalHarmonicGravity:
+    """Arbitrary degree/order Earth gravity model using unnormalized Cunningham Cartesian recurrence.
+
+    Supports loading standard ICGEM `.gfc` files (e.g. NASA/NIMA EGM96s) up to degree <= 40 with zero
+    polar singularity and vectorized batch evaluation over (K,) trajectories simultaneously.
+    """
+
+    def __init__(self, mu: float, r_ref: float, C: np.ndarray, S: np.ndarray):
+        self.mu = _check_finite_float("mu", mu, positive=True)
+        self.r_ref = _check_finite_float("r_ref", r_ref, positive=True)
+        C = np.asarray(C, dtype=float)
+        S = np.asarray(S, dtype=float)
+        if C.ndim != 2 or C.shape != S.shape or C.shape[0] != C.shape[1] or C.shape[0] < 2:
+            raise ValueError("C and S must be square 2-D arrays of equal shape (>= 2x2)")
+        if not (np.all(np.isfinite(C)) and np.all(np.isfinite(S))):
+            raise ValueError("C and S must be finite")
+        self.nmax = C.shape[0] - 1
+        if self.nmax > 40:
+            raise ValueError(f"Unnormalized Cunningham recurrence supports nmax <= 40, got {self.nmax}")
+        self.C = C.copy()
+        self.S = S.copy()
+        # Precompute index masks and recurrence weights for fast vectorized evaluation
+        n_idx, m_idx = np.tril_indices(self.nmax + 1)
+        m0 = m_idx == 0
+        m1 = ~m0
+        self._n0 = n_idx[m0]
+        self._c0 = self.C[self._n0, 0]
+        self._n1 = n_idx[m1]
+        self._m1 = m_idx[m1]
+        self._c1 = self.C[self._n1, self._m1]
+        self._s1 = self.S[self._n1, self._m1]
+        self._f1 = ((self._n1 - self._m1 + 2) * (self._n1 - self._m1 + 1)).astype(float)
+        self._z1 = (self._n1 - self._m1 + 1).astype(float)
+
+    @classmethod
+    def from_gfc(cls, path, max_degree: int = 24) -> "SphericalHarmonicGravity":
+        """Load fully-normalized ICGEM `.gfc` gravity file and unnormalize to degree `max_degree`."""
+        from pathlib import Path
+
+        if isinstance(max_degree, bool) or not isinstance(max_degree, (int, np.integer)) or not (2 <= int(max_degree) <= 40):
+            raise ValueError(f"max_degree must be an integer in [2, 40], got {max_degree!r}")
+        nmax = int(max_degree)
+        C = np.zeros((nmax + 1, nmax + 1), dtype=float)
+        S = np.zeros((nmax + 1, nmax + 1), dtype=float)
+        C[0, 0] = 1.0
+        mu, r_ref = MU, R_E
+        for line in Path(path).read_text(encoding="utf-8", errors="replace").splitlines():
+            parts = line.split()
+            if not parts:
+                continue
+            head = parts[0]
+            if head == "earth_gravity_constant":
+                mu = float(parts[1].replace("D", "E"))
+            elif head == "radius":
+                r_ref = float(parts[1].replace("D", "E"))
+            elif head == "gfc":
+                n, m = int(parts[1]), int(parts[2])
+                if n <= nmax and m <= n:
+                    cnm = float(parts[3].replace("D", "E"))
+                    snm = float(parts[4].replace("D", "E"))
+                    k = 1.0 if m == 0 else 2.0
+                    fac = math.exp(0.5 * (math.log(k * (2 * n + 1)) + math.lgamma(n - m + 1) - math.lgamma(n + m + 1)))
+                    C[n, m] = cnm * fac
+                    S[n, m] = snm * fac
+        return cls(mu, r_ref, C, S)
+
+    def accel_ecef_batch(self, x: np.ndarray, y: np.ndarray, z: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """ECEF gravitational acceleration (ax, ay, az) for vectorized (K,) positions."""
+        nmax = self.nmax
+        re = self.r_ref
+        k_cols = x.shape[0]
+        r2 = x * x + y * y + z * z
+        r = np.sqrt(r2)
+        xi = re * x / r2
+        eta = re * y / r2
+        zeta = re * z / r2
+        rho = (re * re) / r2
+
+        V = np.zeros((nmax + 2, nmax + 2, k_cols), dtype=float)
+        W = np.zeros((nmax + 2, nmax + 2, k_cols), dtype=float)
+        V[0, 0] = re / r
+        for m in range(1, nmax + 2):
+            f = 2 * m - 1
+            V[m, m] = f * (xi * V[m - 1, m - 1] - eta * W[m - 1, m - 1])
+            W[m, m] = f * (xi * W[m - 1, m - 1] + eta * V[m - 1, m - 1])
+        for m in range(0, nmax + 2):
+            for n in range(m + 1, nmax + 2):
+                inv_nm = 1.0 / (n - m)
+                c1 = (2 * n - 1) * inv_nm
+                if n >= m + 2:
+                    c2 = (n + m - 1) * inv_nm
+                    V[n, m] = c1 * zeta * V[n - 1, m] - c2 * rho * V[n - 2, m]
+                    W[n, m] = c1 * zeta * W[n - 1, m] - c2 * rho * W[n - 2, m]
+                else:
+                    V[n, m] = c1 * zeta * V[n - 1, m]
+                    W[n, m] = c1 * zeta * W[n - 1, m]
+
+        # Vectorized zonal (m = 0) and tesseral/sectorial (m >= 1) sums
+        n0 = self._n0
+        ax = -np.sum(self._c0[:, None] * V[n0 + 1, 1], axis=0)
+        ay = -np.sum(self._c0[:, None] * W[n0 + 1, 1], axis=0)
+        az = -np.sum(((n0 + 1) * self._c0)[:, None] * V[n0 + 1, 0], axis=0)
+
+        n1, m1 = self._n1, self._m1
+        c1, s1 = self._c1[:, None], self._s1[:, None]
+        f1 = self._f1[:, None]
+        vp = V[n1 + 1, m1 + 1]
+        wp = W[n1 + 1, m1 + 1]
+        vm = V[n1 + 1, m1 - 1]
+        wm = W[n1 + 1, m1 - 1]
+        v0 = V[n1 + 1, m1]
+        w0 = W[n1 + 1, m1]
+
+        ax = ax + 0.5 * np.sum((-c1 * vp - s1 * wp) + f1 * (c1 * vm + s1 * wm), axis=0)
+        ay = ay + 0.5 * np.sum((-c1 * wp + s1 * vp) + f1 * (-c1 * wm + s1 * vm), axis=0)
+        az = az + np.sum(self._z1[:, None] * (-c1 * v0 - s1 * w0), axis=0)
+
+        scale = self.mu / (re * re)
+        return scale * ax, scale * ay, scale * az
+
+
+# ============================================================================================
 # Full-Force Model (supports scalar state (6,) and vectorized batch (6, K))
 # ============================================================================================
 @dataclass
@@ -195,6 +319,8 @@ class FullForceModel:
     omega_atm: float = OMEGA_E
     density: Callable[[float, float, float, float], float] | None = None
     density_scale: float = 1.0
+    epoch_jd: float = orbit.EPOCH_JD
+    gravity_model: SphericalHarmonicGravity | None = None
 
     def __post_init__(self):
         self.mu = _check_finite_float("mu", self.mu, positive=True)
@@ -209,6 +335,7 @@ class FullForceModel:
         self.B = _check_finite_float("B", self.B, nonneg=True)
         self.omega_atm = _check_finite_float("omega_atm", self.omega_atm)
         self.density_scale = _check_finite_float("density_scale", self.density_scale)
+        self.epoch_jd = _check_finite_float("epoch_jd", self.epoch_jd, positive=True)
 
     def _third_body_batch(self, x, y, z, rb: tuple[float, float, float], mu_b: float):
         """Battin's cancellation-free third-body acceleration for vectorized (K,) positions."""
@@ -225,7 +352,13 @@ class FullForceModel:
         k = -mu_b / d3
         return k * (x + fq * rbx), k * (y + fq * rby), k * (z + fq * rbz)
 
-    def accel_batch(self, t: float, states: np.ndarray, alpha_vec: np.ndarray | None = None) -> np.ndarray:
+    def accel_batch(
+        self,
+        t: float,
+        states: np.ndarray,
+        alpha_vec: np.ndarray | None = None,
+        cr_vec: np.ndarray | None = None,
+    ) -> np.ndarray:
         """Vectorized acceleration for states of shape (6, K). Returns (3, K)."""
         x, y, z = states[0], states[1], states[2]
         vx, vy, vz = states[3], states[4], states[5]
@@ -235,68 +368,78 @@ class FullForceModel:
         mr3 = self.mu / (r2 * r)
         re2 = R_E * R_E
 
-        # Point mass
-        ax = -mr3 * x
-        ay = -mr3 * y
-        az = -mr3 * z
-
-        s = z / r
-        s2 = s * s
-
-        # J2
-        if self.j2 != 0.0:
-            f2 = 1.5 * self.j2 * re2 * inv_r2
-            cxy = f2 * (1.0 - 5.0 * s2)
-            cz = f2 * (3.0 - 5.0 * s2)
-            ax = ax - mr3 * x * cxy
-            ay = ay - mr3 * y * cxy
-            az = az - mr3 * z * cz
-
-        # J3
-        if self.j3 != 0.0:
-            re3 = re2 * R_E
-            k3 = 0.5 * self.mu * self.j3 * re3 / (r2 * r2 * r)
-            k3xy = 5.0 * k3 * s * (7.0 * s2 - 3.0) / r
-            ax = ax + k3xy * x
-            ay = ay + k3xy * y
-            az = az + k3 * (35.0 * s2 * s2 - 30.0 * s2 + 3.0)
-
-        # J4
-        if self.j4 != 0.0:
-            re4 = re2 * re2
-            k4 = 0.625 * self.mu * self.j4 * re4 / (r2 * r2 * r2 * r)
-            k4xy = 3.0 * k4 * (21.0 * s2 * s2 - 14.0 * s2 + 1.0)
-            k4z = k4 * (63.0 * s2 * s2 - 70.0 * s2 + 15.0)
-            ax = ax + k4xy * x
-            ay = ay + k4xy * y
-            az = az + k4z * z
-
-        # Rotating-Earth C22, S22
-        if self.c22 != 0.0 or self.s22 != 0.0:
-            th = _gmst_scalar(t)
+        if self.gravity_model is not None:
+            th = _gmst_scalar(t, self.epoch_jd)
             ct, st = math.cos(th), math.sin(th)
             xf = ct * x + st * y
             yf = -st * x + ct * y
-            zf = z
-            q22 = self.c22 * (xf * xf - yf * yf) + 2.0 * self.s22 * xf * yf
-            k22 = 3.0 * self.mu * re2 / (r2 * r2 * r)
-            five_q_r2 = 5.0 * q22 * inv_r2
-            axf = k22 * (2.0 * self.c22 * xf + 2.0 * self.s22 * yf - five_q_r2 * xf)
-            ayf = k22 * (-2.0 * self.c22 * yf + 2.0 * self.s22 * xf - five_q_r2 * yf)
-            azf = k22 * (-five_q_r2 * zf)
-            ax = ax + (ct * axf - st * ayf)
-            ay = ay + (st * axf + ct * ayf)
-            az = az + azf
+            axf, ayf, azf = self.gravity_model.accel_ecef_batch(xf, yf, z)
+            ax = ct * axf - st * ayf
+            ay = st * axf + ct * ayf
+            az = azf
+        else:
+            # Point mass
+            ax = -mr3 * x
+            ay = -mr3 * y
+            az = -mr3 * z
+
+            s = z / r
+            s2 = s * s
+
+            # J2
+            if self.j2 != 0.0:
+                f2 = 1.5 * self.j2 * re2 * inv_r2
+                cxy = f2 * (1.0 - 5.0 * s2)
+                cz = f2 * (3.0 - 5.0 * s2)
+                ax = ax - mr3 * x * cxy
+                ay = ay - mr3 * y * cxy
+                az = az - mr3 * z * cz
+
+            # J3
+            if self.j3 != 0.0:
+                re3 = re2 * R_E
+                k3 = 0.5 * self.mu * self.j3 * re3 / (r2 * r2 * r)
+                k3xy = 5.0 * k3 * s * (7.0 * s2 - 3.0) / r
+                ax = ax + k3xy * x
+                ay = ay + k3xy * y
+                az = az + k3 * (35.0 * s2 * s2 - 30.0 * s2 + 3.0)
+
+            # J4
+            if self.j4 != 0.0:
+                re4 = re2 * re2
+                k4 = 0.625 * self.mu * self.j4 * re4 / (r2 * r2 * r2 * r)
+                k4xy = 3.0 * k4 * (21.0 * s2 * s2 - 14.0 * s2 + 1.0)
+                k4z = k4 * (63.0 * s2 * s2 - 70.0 * s2 + 15.0)
+                ax = ax + k4xy * x
+                ay = ay + k4xy * y
+                az = az + k4z * z
+
+            # Rotating-Earth C22, S22
+            if self.c22 != 0.0 or self.s22 != 0.0:
+                th = _gmst_scalar(t, self.epoch_jd)
+                ct, st = math.cos(th), math.sin(th)
+                xf = ct * x + st * y
+                yf = -st * x + ct * y
+                zf = z
+                q22 = self.c22 * (xf * xf - yf * yf) + 2.0 * self.s22 * xf * yf
+                k22 = 3.0 * self.mu * re2 / (r2 * r2 * r)
+                five_q_r2 = 5.0 * q22 * inv_r2
+                axf = k22 * (2.0 * self.c22 * xf + 2.0 * self.s22 * yf - five_q_r2 * xf)
+                ayf = k22 * (-2.0 * self.c22 * yf + 2.0 * self.s22 * xf - five_q_r2 * yf)
+                azf = k22 * (-five_q_r2 * zf)
+                ax = ax + (ct * axf - st * ayf)
+                ay = ay + (st * axf + ct * ayf)
+                az = az + azf
 
         # Third-body Moon
         if self.third_body_moon:
-            amx, amy, amz = self._third_body_batch(x, y, z, moon_position(t), MU_MOON)
+            amx, amy, amz = self._third_body_batch(x, y, z, moon_position(t, self.epoch_jd), MU_MOON)
             ax = ax + amx
             ay = ay + amy
             az = az + amz
 
         # Third-body Sun & SRP (share solar position)
-        rsun = sun_position(t) if (self.third_body_sun or self.srp) else None
+        rsun = sun_position(t, self.epoch_jd) if (self.third_body_sun or self.srp) else None
         if self.third_body_sun and rsun is not None:
             asx, asy, asz = self._third_body_batch(x, y, z, rsun, MU_SUN)
             ax = ax + asx
@@ -313,7 +456,8 @@ class FullForceModel:
             u_pen = np.clip((perp - (R_E - w_pen)) / (2.0 * w_pen), 0.0, 1.0)
             nu_pen = u_pen * u_pen * (3.0 - 2.0 * u_pen)
             nu = np.where(proj < 0.0, nu_pen, 1.0)
-            ksrp = orbit.P_SUN * self.cr * self.area / self.mass
+            cr_eff = self.cr if cr_vec is None else (self.cr * cr_vec)
+            ksrp = orbit.P_SUN * cr_eff * self.area / self.mass
             srp_m = -ksrp * nu
             ax = ax + srp_m * sx
             ay = ay + srp_m * sy
@@ -393,11 +537,12 @@ def _propagate_bundle(
     t_eval: np.ndarray,
     fm: FullForceModel,
     *,
+    cr_vec: np.ndarray | None = None,
     method: str = "DOP853",
     rtol: float = 1e-10,
     atol: float = 1e-10,
 ) -> np.ndarray:
-    """Simultaneously propagate K=8 trajectories (nominal + 7 finite-difference columns) in one solve_ivp call.
+    """Simultaneously propagate K trajectories (nominal + 7 or 8 finite-difference columns) in one solve_ivp call.
 
     Returns array of shape (len(t_eval), 6, K).
     """
@@ -406,7 +551,7 @@ def _propagate_bundle(
 
     def rhs(t, y):
         mat = y.reshape(6, k_cols)
-        acc = fm.accel_batch(t, mat, alpha_vec=alpha_vec)
+        acc = fm.accel_batch(t, mat, alpha_vec=alpha_vec, cr_vec=cr_vec)
         out = np.empty_like(mat)
         out[:3] = mat[3:]
         out[3:] = acc
@@ -435,6 +580,8 @@ class ArcFitResult:
     n_iter: int
     converged: bool
     cov: np.ndarray
+    cr_scale_hat: float = 1.0
+    sigma_cr_scale: float = 0.0
 
 
 def _initial_state_from_positions(t_obs: np.ndarray, r_obs: np.ndarray, v_obs=None) -> np.ndarray:
@@ -463,16 +610,21 @@ def fit_arc(
     sigma_v: float | None = None,
     state0_init=None,
     alpha_init: float = 1.0,
+    fit_cr: bool = False,
+    cr_scale_init: float = 1.0,
     method: str = "DOP853",
     rtol: float = 1e-11,
     atol: float = 1e-11,
     max_iter: int = 10,
     tol: float = 1e-5,
 ) -> ArcFitResult:
-    """Batch WLS dynamic arc fit estimating [r0(3), v0(3), alpha] over kinematic POD positions.
+    """Batch WLS dynamic arc fit estimating [r0(3), v0(3), alpha] (or + [cr_scale] when fit_cr=True)
+    over kinematic POD positions.
 
     fm_est must have drag enabled (B > 0 and density callable). alpha scales fm_est.density linearly:
         rho_model(t, r) = alpha * fm_est.density(t, x, y, z).
+    When fit_cr=True (recommended at 500-600 km Solar Min where SRP >= drag), also co-estimates
+    cr_scale multiplying fm_est.cr to remove SRP model-error bias cleanly.
 
     DbC (daemon zone): fail fast on non-finite, shape mismatch, sigma_r <= 0, drag disabled, or < 4 epochs.
     """
@@ -480,10 +632,13 @@ def fit_arc(
         raise ValueError(f"method must be one of {VALID_METHODS}, got {method!r}")
     sigma_r = _check_finite_float("sigma_r", sigma_r, positive=True)
     alpha_init = _check_finite_float("alpha_init", alpha_init)
+    cr_scale_init = _check_finite_float("cr_scale_init", cr_scale_init)
     rtol = _check_finite_float("rtol", rtol, positive=True)
     atol = _check_finite_float("atol", atol, positive=True)
     if fm_est.B <= 0.0 or fm_est.density is None:
         raise ValueError("fm_est must have drag enabled (B > 0 and density callable) to estimate density scale")
+    if fit_cr and (not fm_est.srp or fm_est.cr <= 0.0 or fm_est.area <= 0.0):
+        raise ValueError("fit_cr=True requires SRP enabled with cr > 0 and area > 0")
 
     t_obs = np.asarray(t_obs, dtype=float)
     r_obs = np.asarray(r_obs, dtype=float)
@@ -510,41 +665,58 @@ def fit_arc(
         s_cur = _initial_state_from_positions(t_obs, r_obs, v_obs=v_obs)
 
     alpha_cur = float(alpha_init)
+    cr_cur = float(cr_scale_init)
+    n_par = 8 if fit_cr else 7
 
     # Perturbation steps chosen large enough to sit >> integrator tolerance yet well within linear regime
     sr_step = 10.0     # 10 m
     sv_step = 1.0e-2   # 1 cm/s
     sa_scale = max(abs(alpha_cur), 1.0)
+    scr_scale = max(abs(cr_cur), 1.0)
 
-    def _eval_resid_and_jac(s_vec: np.ndarray, a_val: float):
+    def _eval_resid_and_jac(s_vec: np.ndarray, a_val: float, cr_val: float):
         da = max(0.05 * abs(a_val), 0.05 * sa_scale)
-        steps = np.array([sr_step, sr_step, sr_step, sv_step, sv_step, sv_step, da], dtype=float)
-        states0 = np.repeat(s_vec[:, None], 8, axis=1)
+        dcr = max(0.05 * abs(cr_val), 0.05 * scr_scale)
+        steps = np.array(
+            [sr_step, sr_step, sr_step, sv_step, sv_step, sv_step, da] + ([dcr] if fit_cr else []),
+            dtype=float,
+        )
+        k_cols = n_par + 1
+        states0 = np.repeat(s_vec[:, None], k_cols, axis=1)
         for j in range(6):
             states0[j, j + 1] += steps[j]
-        a_vec = np.full(8, a_val, dtype=float)
+        a_vec = np.full(k_cols, a_val, dtype=float)
         a_vec[7] += da
+        cr_vec = None
+        if fit_cr:
+            cr_vec = np.full(k_cols, cr_val, dtype=float)
+            cr_vec[8] += dcr
 
-        traj = _propagate_bundle(states0, a_vec, t_obs, fm_est, method=method, rtol=rtol, atol=atol)
+        traj = _propagate_bundle(
+            states0, a_vec, t_obs, fm_est, cr_vec=cr_vec, method=method, rtol=rtol, atol=atol
+        )
         nom = traj[:, :, 0]
         res_r = (r_obs - nom[:, :3]).reshape(-1) / sigma_r
 
-        col_scales = np.array([1.0, 1.0, 1.0, 1e-3, 1e-3, 1e-3, sa_scale], dtype=float)
-        jac_r = np.empty((3 * len(t_obs), 7), dtype=float)
-        for j in range(7):
+        col_scales = np.array(
+            [1.0, 1.0, 1.0, 1e-3, 1e-3, 1e-3, sa_scale] + ([scr_scale] if fit_cr else []),
+            dtype=float,
+        )
+        jac_r = np.empty((3 * len(t_obs), n_par), dtype=float)
+        for j in range(n_par):
             jac_r[:, j] = ((traj[:, :3, j + 1] - nom[:, :3]).reshape(-1) / steps[j]) * (col_scales[j] / sigma_r)
 
         if use_vel:
             res_v = (v_obs - nom[:, 3:]).reshape(-1) / sigma_v
-            jac_v = np.empty((3 * len(t_obs), 7), dtype=float)
-            for j in range(7):
+            jac_v = np.empty((3 * len(t_obs), n_par), dtype=float)
+            for j in range(n_par):
                 jac_v[:, j] = ((traj[:, 3:, j + 1] - nom[:, 3:]).reshape(-1) / steps[j]) * (col_scales[j] / sigma_v)
             return nom, np.concatenate([res_r, res_v]), np.vstack([jac_r, jac_v]), col_scales
         return nom, res_r, jac_r, col_scales
 
     converged = False
     n_iter = 0
-    nom, res, jac, col_scales = _eval_resid_and_jac(s_cur, alpha_cur)
+    nom, res, jac, col_scales = _eval_resid_and_jac(s_cur, alpha_cur, cr_cur)
     cost = float(np.dot(res, res))
 
     for it in range(1, max_iter + 1):
@@ -556,6 +728,7 @@ def fit_arc(
             float(np.linalg.norm(dx[:3])) / 1.0,
             float(np.linalg.norm(dx[3:6])) / 1e-3,
             abs(dx[6]) / max(abs(alpha_cur), 1e-6),
+            (abs(dx[7]) / max(abs(cr_cur), 1e-6)) if fit_cr else 0.0,
         )
         if raw_step_norm < tol:
             converged = True
@@ -568,11 +741,13 @@ def fit_arc(
         while lam >= 1.0 / 64.0:
             s_try = s_cur + lam * dx[:6]
             a_try = alpha_cur + lam * dx[6]
-            nom_try, res_try, jac_try, cs_try = _eval_resid_and_jac(s_try, a_try)
+            cr_try = cr_cur + (lam * dx[7] if fit_cr else 0.0)
+            nom_try, res_try, jac_try, cs_try = _eval_resid_and_jac(s_try, a_try, cr_try)
             cost_try = float(np.dot(res_try, res_try))
             if cost_try <= prev_cost * (1.0 + 1e-9) + 1e-12:
                 s_cur = s_try
                 alpha_cur = a_try
+                cr_cur = cr_try
                 nom, res, jac, col_scales = nom_try, res_try, jac_try, cs_try
                 cost = cost_try
                 accepted = True
@@ -597,10 +772,11 @@ def fit_arc(
     cov_u = (vt.T * inv_s2) @ vt
     cov = (col_scales[:, None] * cov_u) * col_scales[None, :]
     sigma_alpha = float(math.sqrt(max(cov[6, 6], 0.0)))
+    sigma_cr = float(math.sqrt(max(cov[7, 7], 0.0))) if fit_cr else 0.0
 
     pos_err = r_obs - nom[:, :3]
     rms_pos_m = float(np.sqrt(np.mean(pos_err * pos_err)))
-    dof = max(len(res) - 7, 1)
+    dof = max(len(res) - n_par, 1)
     chi2_red = float(cost / dof)
 
     # Compute drag-kernel-weighted arc-mean nominal density along fitted trajectory
@@ -627,6 +803,8 @@ def fit_arc(
         n_iter=n_iter,
         converged=converged,
         cov=cov,
+        cr_scale_hat=float(cr_cur),
+        sigma_cr_scale=sigma_cr,
     )
 
 
