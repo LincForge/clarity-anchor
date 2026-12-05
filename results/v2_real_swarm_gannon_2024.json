@@ -1,0 +1,225 @@
+{
+ "B_eff_fitted_mean_m2_kg": 0.009701057039391227,
+ "B_eff_fitted_rel_std": 0.19074730442059257,
+ "B_model_m2_kg": 0.00975,
+ "K0_ground_cal": 1.2736010257773853,
+ "arc_z_inv_rms_err": 0.1834230612698868,
+ "arcs": [
+  {
+   "alpha_hat": 0.7324752689940989,
+   "arc_idx": 0,
+   "converged": true,
+   "rho_arc_hat": 1.1074821086053548e-12,
+   "rms_pos_m": 2.342690852795745,
+   "sigma_alpha": 0.0030164785914926517,
+   "t_end_s": 16920.0,
+   "t_start_s": 0.0
+  },
+  {
+   "alpha_hat": 0.7510512068533969,
+   "arc_idx": 1,
+   "converged": true,
+   "rho_arc_hat": 1.1694175247791253e-12,
+   "rms_pos_m": 2.4209987317417174,
+   "sigma_alpha": 0.0029789005168325833,
+   "t_end_s": 33840.0,
+   "t_start_s": 16920.0
+  },
+  {
+   "alpha_hat": 0.7981155113568487,
+   "arc_idx": 2,
+   "converged": true,
+   "rho_arc_hat": 1.2949871935245316e-12,
+   "rms_pos_m": 3.586504434633833,
+   "sigma_alpha": 0.0028371091413298085,
+   "t_end_s": 50760.0,
+   "t_start_s": 33840.0
+  },
+  {
+   "alpha_hat": 1.042864087783398,
+   "arc_idx": 3,
+   "converged": true,
+   "rho_arc_hat": 1.859465806116251e-12,
+   "rms_pos_m": 3.0628215725073002,
+   "sigma_alpha": 0.002727671500186031,
+   "t_end_s": 67680.0,
+   "t_start_s": 50760.0
+  },
+  {
+   "alpha_hat": 0.9517968937696359,
+   "arc_idx": 4,
+   "converged": true,
+   "rho_arc_hat": 3.332169422002703e-12,
+   "rms_pos_m": 3.1484022345113503,
+   "sigma_alpha": 0.0012754575202904087,
+   "t_end_s": 84600.0,
+   "t_start_s": 67680.0
+  },
+  {
+   "alpha_hat": 0.7583455832174814,
+   "arc_idx": 5,
+   "converged": true,
+   "rho_arc_hat": 4.324114837548584e-12,
+   "rms_pos_m": 3.222907975634279,
+   "sigma_alpha": 0.0008100385952145349,
+   "t_end_s": 101520.0,
+   "t_start_s": 84600.0
+  },
+  {
+   "alpha_hat": 0.7839742627941456,
+   "arc_idx": 6,
+   "converged": true,
+   "rho_arc_hat": 4.665072043544449e-12,
+   "rms_pos_m": 3.3575104485090024,
+   "sigma_alpha": 0.0007590519362435365,
+   "t_end_s": 118440.0,
+   "t_start_s": 101520.0
+  },
+  {
+   "alpha_hat": 0.7624921766718868,
+   "arc_idx": 7,
+   "converged": true,
+   "rho_arc_hat": 3.98198456877146e-12,
+   "rms_pos_m": 2.4555315194119243,
+   "sigma_alpha": 0.0008644047398661837,
+   "t_end_s": 135360.0,
+   "t_start_s": 118440.0
+  },
+  {
+   "alpha_hat": 0.877045037147087,
+   "arc_idx": 8,
+   "converged": true,
+   "rho_arc_hat": 3.4645142852881572e-12,
+   "rms_pos_m": 2.27145419227033,
+   "sigma_alpha": 0.0011748519329660497,
+   "t_end_s": 152280.0,
+   "t_start_s": 135360.0
+  },
+  {
+   "alpha_hat": 0.6835234329660658,
+   "arc_idx": 9,
+   "converged": true,
+   "rho_arc_hat": 1.876109786724316e-12,
+   "rms_pos_m": 2.0872622429131957,
+   "sigma_alpha": 0.0016488944186489518,
+   "t_end_s": 169200.0,
+   "t_start_s": 152280.0
+  },
+  {
+   "alpha_hat": 0.5139024785995431,
+   "arc_idx": 10,
+   "converged": true,
+   "rho_arc_hat": 9.89958610553156e-13,
+   "rms_pos_m": 2.6483238485348233,
+   "sigma_alpha": 0.0024494358394321894,
+   "t_end_s": 186120.0,
+   "t_start_s": 169200.0
+  },
+  {
+   "alpha_hat": 0.8456045982825565,
+   "arc_idx": 11,
+   "converged": true,
+   "rho_arc_hat": 1.4101729537857798e-12,
+   "rms_pos_m": 1.6635064508992112,
+   "sigma_alpha": 0.0027391678835108142,
+   "t_end_s": 203040.0,
+   "t_start_s": 186120.0
+  },
+  {
+   "alpha_hat": 1.124547135040731,
+   "arc_idx": 12,
+   "converged": true,
+   "rho_arc_hat": 1.6676217256621804e-12,
+   "rms_pos_m": 2.6666701913569497,
+   "sigma_alpha": 0.00308850300632267,
+   "t_end_s": 219960.0,
+   "t_start_s": 203040.0
+  },
+  {
+   "alpha_hat": 0.6495599051374633,
+   "arc_idx": 13,
+   "converged": true,
+   "rho_arc_hat": 8.801191559567681e-13,
+   "rms_pos_m": 3.0588519929597147,
+   "sigma_alpha": 0.003406746645131632,
+   "t_end_s": 236880.0,
+   "t_start_s": 219960.0
+  },
+  {
+   "alpha_hat": 0.7819800767331766,
+   "arc_idx": 14,
+   "converged": true,
+   "rho_arc_hat": 1.1030498333030574e-12,
+   "rms_pos_m": 3.0663924192821708,
+   "sigma_alpha": 0.003310739803345296,
+   "t_end_s": 253800.0,
+   "t_start_s": 236880.0
+  }
+ ],
+ "calibrated_g5_peak_day_may11": {
+  "accuracy_abs_mean": 0.028418540732278702,
+  "mean_bias": 0.028418540732278702,
+  "precision_std": 0.028018300452978328,
+  "rms": 0.039907876636392836
+ },
+ "calibrated_post_arc1": {
+  "accuracy_abs_mean": 0.006470018257953292,
+  "mean_bias": -0.006470018257953292,
+  "precision_std": 0.04544714746741924,
+  "rms": 0.04590538475150383
+ },
+ "days": [
+  "20240510",
+  "20240511",
+  "20240512"
+ ],
+ "event": "May 10-12, 2024 Gannon G5 Geomagnetic Superstorm",
+ "gravity_model": "EGM96s 24x24",
+ "mean_altitude_km": 482.6081881667603,
+ "mean_arc_rms_pos_m": 2.73732194053077,
+ "mission": "ESA Swarm-A",
+ "n_arcs": 15,
+ "n_orb_per_arc": 3,
+ "passes_15pct_rms_oracle": true,
+ "passes_nasa_occ_20_10": true,
+ "rho_published_max_kg_m3": 7.505276170370716e-12,
+ "rho_published_median_kg_m3": 1.6711124582950808e-12,
+ "rho_published_min_kg_m3": 4.684540928764967e-13,
+ "sources": {
+  "EGM96s.gfc": {
+   "sha256": "4f0326e2ba2c7d3ffdca75c457ef4f2b54de05d6e39e863d78826e6103bc4c4e",
+   "url": "https://icgem.gfz.de/getmodel/gfc/0c8a799f3afc1bd14539b7b8be8892935490f67e6ad5e7765c8873ba0b5c6359/EGM96s.gfc"
+  },
+  "SW_OPER_DNSAPOD_2__20240510T000000_20240510T235930_0301.ZIP": {
+   "sha256": "16e6f1a70a0c4984c2c8f4301ab700ac026590bfc8b0bac4bf23c0698dd5ebac",
+   "url": "https://swarm-diss.eo.esa.int/?do=download&file=swarm/Level2daily/Latest_baselines/DNS/POD/Sat_A/SW_OPER_DNSAPOD_2__20240510T000000_20240510T235930_0301.ZIP"
+  },
+  "SW_OPER_DNSAPOD_2__20240511T000000_20240511T235930_0301.ZIP": {
+   "sha256": "d4c2ef01961b4b6346b8380e48eeeb55ea842f531eec6066e1030fe1cce53ee6",
+   "url": "https://swarm-diss.eo.esa.int/?do=download&file=swarm/Level2daily/Latest_baselines/DNS/POD/Sat_A/SW_OPER_DNSAPOD_2__20240511T000000_20240511T235930_0301.ZIP"
+  },
+  "SW_OPER_DNSAPOD_2__20240512T000000_20240512T235930_0301.ZIP": {
+   "sha256": "a954ac2921c3318ab04aa7c24e151cdea8cbf75041b6b580cc232a5e7d62ff5f",
+   "url": "https://swarm-diss.eo.esa.int/?do=download&file=swarm/Level2daily/Latest_baselines/DNS/POD/Sat_A/SW_OPER_DNSAPOD_2__20240512T000000_20240512T235930_0301.ZIP"
+  },
+  "SW_OPER_MODA_SC_1B_20240510T000000_20240510T235959_0601.ZIP": {
+   "sha256": "bd5b94b0a1881c5d9dce852b2c38287eed10d5e3d25da02ab61ec80b62f4b9c2",
+   "url": "https://swarm-diss.eo.esa.int/?do=download&file=swarm/Level1b/Latest_baselines/MODx_SC/Sat_A/SW_OPER_MODA_SC_1B_20240510T000000_20240510T235959_0601.ZIP"
+  },
+  "SW_OPER_MODA_SC_1B_20240511T000000_20240511T235959_0601.ZIP": {
+   "sha256": "42fe5ce8075a3213d0a65c3f83a8193146cac04cd0fbb7b8c8b041ab9105a136",
+   "url": "https://swarm-diss.eo.esa.int/?do=download&file=swarm/Level1b/Latest_baselines/MODx_SC/Sat_A/SW_OPER_MODA_SC_1B_20240511T000000_20240511T235959_0601.ZIP"
+  },
+  "SW_OPER_MODA_SC_1B_20240512T000000_20240512T235959_0601.ZIP": {
+   "sha256": "b42e15a102d1dd397d45785095ec27bd3fa5ea109bd87d788e53a6196d717343",
+   "url": "https://swarm-diss.eo.esa.int/?do=download&file=swarm/Level1b/Latest_baselines/MODx_SC/Sat_A/SW_OPER_MODA_SC_1B_20240512T000000_20240512T235959_0601.ZIP"
+  }
+ },
+ "storm_peak_to_quiet_ratio": 16.021369616572883,
+ "uncalibrated_post_arc1": {
+  "accuracy_abs_mean": 0.235510529436003,
+  "mean_bias": 0.235510529436003,
+  "precision_std": 0.028741121552527504,
+  "rms": 0.2372577955375199
+ }
+}

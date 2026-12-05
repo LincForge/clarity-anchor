@@ -34,6 +34,49 @@ def b_true(h_m: float) -> float:
     return cd_of_h(h_m) * AREA / MASS
 
 
+def sentman_cd(v_rel, T_inf, mean_mass_kg, alpha_E: float = 0.90, T_wall: float = 300.0):
+    """Sentman (1961) free-molecular drag coefficient C_D for a spherical/bluff satellite host.
+
+    C_D(s) = (2 s^2 + 1) / (sqrt(pi) s^3) exp(-s^2)
+             + (4 s^4 + 4 s^2 - 1) / (2 s^4) erf(s)
+             + (2 sqrt(pi) / (3 s)) sqrt(T_r / T_inf),
+    where s = v_rel / sqrt(2 k_B T_inf / mean_mass_kg) and
+    T_r / T_inf = (1 - alpha_E) * (2/3) s^2 + alpha_E * (T_wall / T_inf).
+
+    DbC (daemon zone): fail fast on non-finite, <= 0 inputs, or alpha_E outside (0, 1].
+    """
+    from scipy.special import erf
+
+    kb = 1.380649e-23
+    for name, val in (("alpha_E", alpha_E), ("T_wall", T_wall)):
+        if isinstance(val, bool) or not isinstance(val, (int, float, np.integer, np.floating)) or not (
+            math.isfinite(val) and val > 0.0
+        ):
+            raise ValueError(f"{name} must be a finite number > 0, got {val!r}")
+    if float(alpha_E) > 1.0:
+        raise ValueError(f"alpha_E must be in (0, 1], got {alpha_E!r}")
+
+    scalar_out = all(np.ndim(x) == 0 for x in (v_rel, T_inf, mean_mass_kg))
+    v = np.asarray(v_rel, dtype=float)
+    ti = np.asarray(T_inf, dtype=float)
+    mm = np.asarray(mean_mass_kg, dtype=float)
+    for name, arr in (("v_rel", v), ("T_inf", ti), ("mean_mass_kg", mm)):
+        if not np.all(np.isfinite(arr)) or np.any(arr <= 0.0):
+            raise ValueError(f"{name} must be finite and > 0")
+
+    s = v / np.sqrt(2.0 * kb * ti / mm)
+    s2 = s * s
+    s4 = s2 * s2
+    tr_over_ti = (1.0 - float(alpha_E)) * (2.0 / 3.0) * s2 + float(alpha_E) * (float(T_wall) / ti)
+    sqrt_pi = math.sqrt(math.pi)
+    cd = (
+        ((2.0 * s2 + 1.0) / (sqrt_pi * s2 * s)) * np.exp(-s2)
+        + ((4.0 * s4 + 4.0 * s2 - 1.0) / (2.0 * s4)) * erf(s)
+        + (2.0 * sqrt_pi / (3.0 * s)) * np.sqrt(tr_over_ti)
+    )
+    return float(cd) if scalar_out else cd
+
+
 def drag_area_factor(theta, side_ratio: float = 1.0):
     """Round 4: drag area of the host relative to its front face, A(theta) / A_front = cos|theta| + r_s |sin theta|.
 

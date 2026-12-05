@@ -86,18 +86,61 @@ def eci_to_geodetic(t, r):
     return np.degrees(lat), lon, alt
 
 
-def msis_eval(t, r):
-    """NRLMSIS 2.0 at ECI positions. Returns total mass density (kg/m^3) and species number densities (m^-3)."""
+def _check_space_weather(f107: float, f107a: float | None, ap: float) -> tuple[float, float, float]:
+    """DbC (daemon zone): validate F10.7, F10.7a (> 0, finite) and Ap (>= 0, finite)."""
+    if isinstance(f107, bool) or not isinstance(f107, (int, float, np.integer, np.floating)) or not (
+            math.isfinite(f107) and f107 > 0.0):
+        raise ValueError(f"f107 must be a finite number > 0, got {f107!r}")
+    fa = float(f107) if f107a is None else f107a
+    if isinstance(fa, bool) or not isinstance(fa, (int, float, np.integer, np.floating)) or not (
+            math.isfinite(fa) and fa > 0.0):
+        raise ValueError(f"f107a must be a finite number > 0, got {fa!r}")
+    if isinstance(ap, bool) or not isinstance(ap, (int, float, np.integer, np.floating)) or not (
+            math.isfinite(ap) and ap >= 0.0):
+        raise ValueError(f"ap must be a finite number >= 0, got {ap!r}")
+    return float(f107), float(fa), float(ap)
+
+
+def _build_ap_matrix(t: np.ndarray, ap: float, ap_profile) -> np.ndarray:
+    """Build (n, 7) NRLMSIS Ap matrix from scalar ap or time-varying ap_profile (callable or 1-D array)."""
+    n = len(t)
+    if ap_profile is None:
+        return np.full((n, 7), ap, dtype=float)
+    if callable(ap_profile):
+        # Evaluate current Ap and 3-hour lagged geomagnetic history columns for pymsis
+        lags_s = (0.0, 0.0, 3 * 3600.0, 6 * 3600.0, 9 * 3600.0, 12 * 3600.0, 24 * 3600.0)
+        cols = []
+        for lag in lags_s:
+            vals = np.asarray(ap_profile(t - lag), dtype=float)
+            if vals.shape != (n,) or not np.all(np.isfinite(vals)) or np.any(vals < 0.0):
+                raise ValueError("ap_profile must return finite values >= 0 matching len(t)")
+            cols.append(vals)
+        return np.column_stack(cols)
+    vals = np.asarray(ap_profile, dtype=float)
+    if vals.ndim != 1 or len(vals) != n or not np.all(np.isfinite(vals)) or np.any(vals < 0.0):
+        raise ValueError("ap_profile array must be 1-D, finite, >= 0, and match len(t)")
+    return np.repeat(vals[:, None], 7, axis=1)
+
+
+def msis_eval(t, r, f107: float = F107, f107a: float | None = None, ap: float = AP,
+              ap_profile=None, return_temp: bool = False):
+    """NRLMSIS 2.0 at ECI positions. Returns total mass density (kg/m^3) and species number densities (m^-3),
+    plus temperature (K) when return_temp=True."""
+    f107, fa, ap = _check_space_weather(f107, f107a, ap)
     t = np.atleast_1d(np.asarray(t, float))
     lat, lon, alt = eci_to_geodetic(t, r)
     n = len(t)
     dates = np.datetime64(orbit.EPOCH_ISO) + np.round(t * 1e3).astype("timedelta64[ms]")
+    aps = _build_ap_matrix(t, ap, ap_profile)
     out = pymsis.calculate(dates, lon, lat, alt / 1e3,
-                           f107s=np.full(n, F107), f107as=np.full(n, F107A),
-                           aps=np.full((n, 7), AP), version=2.0)
+                           f107s=np.full(n, f107), f107as=np.full(n, fa),
+                           aps=aps, version=2.0)
     out = np.asarray(out).reshape(n, -1)
     rho = out[:, pymsis.Variable.MASS_DENSITY]
     species = {k: np.nan_to_num(out[:, _MSIS_COL[k]]) for k in SPECIES}
+    if return_temp:
+        temp = np.nan_to_num(out[:, pymsis.Variable.TEMPERATURE], nan=800.0)
+        return rho, species, temp
     return rho, species
 
 
@@ -112,21 +155,26 @@ class TruthField:
     T_orb: float
     phi1: float
     phi2: float
+    temp: np.ndarray | None = None  # local temperature (K) along reference (Wave 2 Sentman C_D)
+    use_scalar_storm: bool = True
 
     @classmethod
-    def from_reference(cls, t, r, T_orb: float, seed: int = 1):
+    def from_reference(cls, t, r, T_orb: float, seed: int = 1,
+                       f107: float = F107, f107a: float | None = None, ap: float = AP,
+                       ap_profile=None, use_scalar_storm: bool = True):
         t = np.asarray(t, float)
         dt = float(t[1] - t[0])
         assert np.allclose(np.diff(t), dt), "reference grid must be uniform"
         rn = np.linalg.norm(r, axis=1)
-        rho0, sp = msis_eval(t, r)
-        rho1, _ = msis_eval(t, r * ((rn + 1000.0) / rn)[:, None])
+        rho0, sp, temp0 = msis_eval(t, r, f107=f107, f107a=f107a, ap=ap, ap_profile=ap_profile, return_temp=True)
+        rho1, _ = msis_eval(t, r * ((rn + 1000.0) / rn)[:, None], f107=f107, f107a=f107a, ap=ap, ap_profile=ap_profile)
         H = 1000.0 / np.log(rho0 / rho1)
         md = np.stack([sp[k] * SPECIES_MASS[k] for k in SPECIES], axis=1)
         frac = md / md.sum(axis=1, keepdims=True)
         rng = np.random.default_rng(seed)
         phi1, phi2 = rng.uniform(0, 2 * np.pi, 2)
-        return cls(float(t[0]), dt, np.log(rho0), H, rn, frac, T_orb, float(phi1), float(phi2))
+        return cls(float(t[0]), dt, np.log(rho0), H, rn, frac, T_orb, float(phi1), float(phi2),
+                   temp=temp0, use_scalar_storm=use_scalar_storm)
 
     # --- interpolation helpers -------------------------------------------------
     def _idx(self, t):
@@ -143,8 +191,19 @@ class TruthField:
     def H_at(self, t):
         return self._interp(self.H, t)
 
+    def temp_at(self, t):
+        if self.temp is None:
+            return np.full_like(np.atleast_1d(np.asarray(t, float)), 900.0)
+        return self._interp(self.temp, np.atleast_1d(np.asarray(t, float)))
+
+    def mean_mass_at(self, t):
+        frac = self.mass_fractions(t)
+        inv_m = np.array([1.0 / SPECIES_MASS[k] for k in SPECIES], dtype=float)
+        return 1.0 / (frac @ inv_m)
+
     def multiplier(self, t):
-        return model_error(t, self.T_orb, self.phi1, self.phi2) * storm(t)
+        m = model_error(t, self.T_orb, self.phi1, self.phi2)
+        return m * storm(t) if self.use_scalar_storm else m
 
     def density(self, t, r):
         t = np.atleast_1d(np.asarray(t, float))
@@ -177,5 +236,6 @@ class TruthField:
         rn = math.sqrt(x * x + y * y + z * z)
         m = (1.0 + 0.15 * math.sin(2 * math.pi * t / self.T_orb + self.phi1)
              + 0.10 * math.sin(2 * math.pi * t / 86400.0 + self.phi2))
-        st = 1.0 + STORM_AMP * math.exp(-(((t - STORM_DAY * 86400.0) / STORM_WIDTH_S) ** 2))
-        return math.exp(lr - (rn - rr) / H) * m * st
+        if self.use_scalar_storm:
+            m *= 1.0 + STORM_AMP * math.exp(-(((t - STORM_DAY * 86400.0) / STORM_WIDTH_S) ** 2))
+        return math.exp(lr - (rn - rr) / H) * m

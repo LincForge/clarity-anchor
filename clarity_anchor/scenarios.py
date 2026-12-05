@@ -30,19 +30,24 @@ class Truth:
     frac1: np.ndarray  # species mass fractions at 1 Hz (N,5)
 
 
-def _field_from(t, s, T_orb):
+def _field_from(t, s, T_orb, f107: float = atm.F107, f107a: float | None = None, ap: float = atm.AP):
     step = max(1, int(round(DT_TAB / (t[1] - t[0]))))
-    return atm.TruthField.from_reference(t[::step], s[::step, :3], T_orb=T_orb, seed=1)
+    return atm.TruthField.from_reference(t[::step], s[::step, :3], T_orb=T_orb, seed=1,
+                                         f107=f107, f107a=f107a, ap=ap)
 
 
 def build_truth(h_km: float, days: float = 14.0, iterations: int = 2, use_cache: bool = True,
-                srp: bool = True, dt: float = DT_TRUTH) -> Truth:
+                srp: bool = True, dt: float = DT_TRUTH,
+                f107: float = atm.F107, f107a: float | None = None, ap: float = atm.AP) -> Truth:
     """Propagate the truth orbit with a self-consistent tabulated MSIS field.
 
     pass 0: drag-free reference -> field_0; pass k: drag with field_{k-1} -> traj_k -> field_k.
     The final truth is propagated with field_n whose reference is traj_n (converged to << H).
     """
-    path = CACHE / f"truth_h{int(h_km)}_d{days:g}_srp{int(srp)}_dt{dt:g}.npz"
+    default_sw = (f107 == atm.F107 and f107a is None and ap == atm.AP)
+    fa = f107 if f107a is None else f107a
+    sw_tag = "" if default_sw else f"_f{f107:g}_fa{fa:g}_ap{ap:g}"
+    path = CACHE / f"truth_h{int(h_km)}_d{days:g}_srp{int(srp)}_dt{dt:g}{sw_tag}.npz"
     h = h_km * 1e3
     T_orb = orbit.kepler_period(h)
     B = orbit.b_true(h)
@@ -56,11 +61,11 @@ def build_truth(h_km: float, days: float = 14.0, iterations: int = 2, use_cache:
         off = float(z["off"])
     else:
         t, s = orbit.propagate(s0, t_end, dt, orbit.ForceModel(B=0.0, srp=srp))
-        field = _field_from(t, s, T_orb)
+        field = _field_from(t, s, T_orb, f107=f107, f107a=f107a, ap=ap)
         for _ in range(iterations):
             fm = orbit.ForceModel(B=B, density=field.density_scalar, srp=srp)
             t, s = orbit.propagate(s0, t_end, dt, fm)
-            field = _field_from(t, s, T_orb)
+            field = _field_from(t, s, T_orb, f107=f107, f107a=f107a, ap=ap)
         fm = orbit.ForceModel(B=B, density=field.density_scalar, srp=srp)
         t, s = orbit.propagate(s0, t_end, dt, fm)
         stp = max(1, int(round(DT_TAB / dt)))
@@ -96,10 +101,97 @@ def _truth_kernel(truth):
     return kernel(r1, v1)
 
 
+CD_MODELS = ("fixed", "sentman")
+
+
+def _fit_dynamic_arc_worker(args):
+    from . import dynamic_orbit
+
+    tk, rk, t0_arc, dt_bin, dens_bin, B_model, cr_model, sigma_r, fit_cr = args
+    n_max = len(dens_bin) - 2
+
+    def gauge_dens(t, x, y, z):
+        u = (t - t0_arc) / dt_bin
+        i = int(u)
+        if i < 0:
+            return float(dens_bin[0])
+        if i > n_max:
+            return float(dens_bin[n_max + 1])
+        w = u - i
+        return float(dens_bin[i] * (1.0 - w) + dens_bin[i + 1] * w)
+
+    fm_est = dynamic_orbit.FullForceModel(B=B_model, density=gauge_dens, srp=True, cr=cr_model)
+    res = dynamic_orbit.fit_arc(
+        tk, rk, fm_est, sigma_r=sigma_r, alpha_init=1.0, fit_cr=fit_cr, rtol=1e-10, atol=1e-10
+    )
+    return float(res.alpha_hat), float(res.sigma_alpha), float(res.rms_pos_m)
+
+
+def _build_full_force_truth(
+    h_km: float,
+    days: float,
+    *,
+    f107: float = atm.F107,
+    f107a: float | None = None,
+    ap: float = atm.AP,
+    ap_profile=None,
+    use_scalar_storm: bool = True,
+    cd_model: str = "fixed",
+    cd_alpha_E: float = 0.90,
+) -> tuple[Truth, np.ndarray]:
+    """Propagate full-force (J2+J3+J4+C22/S22 + Moon/Sun + SRP + drag) truth with optional Sentman C_D & Ap(t)."""
+    from . import dynamic_orbit
+
+    h = h_km * 1e3
+    T_orb = orbit.kepler_period(h)
+    B_fixed = orbit.b_true(h)
+    cd_fixed = orbit.cd_of_h(h)
+    s0 = orbit.circular_state(h, INC_DEG)
+    t_end = days * 86400.0
+    t5 = np.arange(0.0, t_end + 0.5, DT_TRUTH)
+    t10 = t5[::2]
+
+    # Reference drag-free full-force orbit for MSIS tabulation
+    fm_ref = dynamic_orbit.FullForceModel(B=0.0, srp=True)
+    _, s_ref = dynamic_orbit.propagate(s0, t10, fm_ref, rtol=1e-10, atol=1e-10)
+    field = atm.TruthField.from_reference(
+        t10, s_ref[:, :3], T_orb=T_orb, seed=1,
+        f107=f107, f107a=f107a, ap=ap, ap_profile=ap_profile, use_scalar_storm=use_scalar_storm,
+    )
+
+    if cd_model == "sentman":
+        vrel_ref = s_ref[:, 3:] - np.cross(np.array([0.0, 0.0, orbit.OMEGA_E]), s_ref[:, :3])
+        v_mag = np.linalg.norm(vrel_ref, axis=1)
+        cd_tab = orbit.sentman_cd(v_mag, field.temp_at(t10), field.mean_mass_at(t10), alpha_E=cd_alpha_E)
+        cd_ratio_tab = cd_tab / cd_fixed
+
+        def eff_density(t, x, y, z):
+            return field.density_scalar(t, x, y, z) * float(np.interp(t, t10, cd_ratio_tab))
+    else:
+        cd_tab = np.full(len(t10), cd_fixed, dtype=float)
+        eff_density = field.density_scalar
+
+    fm_true = dynamic_orbit.FullForceModel(B=B_fixed, density=eff_density, srp=True, cr=orbit.C_R)
+    _, s5 = dynamic_orbit.propagate(s0, t5, fm_true, rtol=1e-11, atol=1e-11)
+
+    t1 = np.arange(0.0, t_end + 0.5, 1.0)
+    r1, _ = orbit.hermite(t5, s5[:, :3], s5[:, 3:], t1)
+    rho1 = field.density(t1, r1)
+    frac1 = field.mass_fractions(t1)
+    cd1 = np.interp(t1, t10, cd_tab)
+    off = float(np.max(np.abs(np.linalg.norm(s5[::2, :3], axis=1) - field.rnorm)))
+    return Truth(h_km, days, t5, s5, field, B_fixed, T_orb, off, t1, rho1, frac1), cd1
+
+
 def run_cell(h_km, grade, eps_B=0.0, n_orb=1, days=14.0, use_cache=True, mc_draws=MC_DRAWS,
              composition=True, gauge_seed=GAUGE_SEED, keep_series=False, k_path=None, noise_seed=None,
              pod_seed=None, estimator="inv", beta=None, variant="A", zero_noise=True, n_zero=1, zr_mode="interp",
-             tau_model=None, nis_gate=None, gate_action="flag"):
+             tau_model=None, nis_gate=None, gate_action="flag",
+             use_effusion: bool = False, recomb_gamma=0.0,
+             pumping_C_o=None, pumping_S_g=0.0, pumping_noble_ratio: float = 1.0,
+             f107: float = atm.F107, f107a: float | None = None, ap: float = atm.AP,
+             use_dynamic_arc: bool = False, fit_cr: bool = False, cd_model: str = "fixed", cd_alpha_E: float = 0.90,
+             ap_profile=None, use_scalar_storm: bool = True, noise_floor: float | None = None):
     """One scenario cell: truth -> gauge -> POD -> anchor -> KF -> metrics.
 
     estimator="inv" (default, round 2): KF state y = 1/K_eff, measurement z_inv = I_pod/I_gauge,
@@ -119,7 +211,17 @@ def run_cell(h_km, grade, eps_B=0.0, n_orb=1, days=14.0, use_cache=True, mc_draw
     Round 4: nis_gate / gate_action switch on the innovation gate of the scalar filter (filter.run); arcs whose
     normalised innovation exceeds the gate are flagged and the 30 s bins after them are tagged degraded.
     nis_gate=None is the ungated cell (no new output keys). Not available with variant "C" (2-state filter).
+
+    v2 (opt-in, preserves rounds 1-4 bit for bit when defaults are kept):
+    use_effusion=True wires gauge.effusion_composition_factor (1/sqrt(m_j) Knudsen chamber physics) with wall
+    recombination fraction recomb_gamma and optional orifice conductance pumping_C_o (L/s) + gauge pumping speed
+    pumping_S_g (L/s, scalar, dict, or 1-D series). f107/f107a/ap set NRLMSIS 2.0 solar/geomagnetic drivers.
+
+    Wave 2 (opt-in): use_dynamic_arc=True replaces legacy J2 endpoint dE with full-force position-only
+    batch WLS dynamic arc fits (dynamic_orbit.fit_arc); cd_model="sentman" enables Sentman (1961) variable
+    C_D(t); ap_profile drives real time-varying NRLMSIS 2.0 storm composition & temperature.
     """
+    import concurrent.futures
     from scipy.integrate import simpson
 
     from . import anchor, gauge, metrics, pod
@@ -127,9 +229,26 @@ def run_cell(h_km, grade, eps_B=0.0, n_orb=1, days=14.0, use_cache=True, mc_draw
 
     if zr_mode not in gauge_modes():
         raise ValueError(f"zr_mode must be one of {gauge_modes()}, got {zr_mode!r}")
+    if cd_model not in CD_MODELS:
+        raise ValueError(f"cd_model must be one of {CD_MODELS}, got {cd_model!r}")
     if nis_gate is not None and beta is not None and variant == "C":
         raise ValueError("nis_gate is not available with variant 'C' (the 2-state filter has no innovation gate)")
-    truth = build_truth(h_km, days=days, use_cache=use_cache)
+    wave2_active = (
+        use_dynamic_arc or cd_model != "fixed" or ap_profile is not None
+        or not use_scalar_storm or noise_floor is not None
+    )
+    v2_active = (
+        use_effusion or pumping_C_o is not None or f107 != atm.F107
+        or f107a is not None or ap != atm.AP or wave2_active
+    )
+    if use_dynamic_arc or cd_model == "sentman" or ap_profile is not None or not use_scalar_storm:
+        truth, cd1 = _build_full_force_truth(
+            h_km, days=days, f107=f107, f107a=f107a, ap=ap, ap_profile=ap_profile,
+            use_scalar_storm=use_scalar_storm, cd_model=cd_model, cd_alpha_E=cd_alpha_E,
+        )
+    else:
+        truth = build_truth(h_km, days=days, use_cache=use_cache, f107=f107, f107a=f107a, ap=ap)
+        cd1 = None
     t1, rho1 = truth.t1, truth.rho1
     rng_g = np.random.default_rng(gauge_seed)
     if k_path is None:
@@ -140,13 +259,32 @@ def run_cell(h_km, grade, eps_B=0.0, n_orb=1, days=14.0, use_cache=True, mc_draw
         K0 = float(K1[0])
     if noise_seed is not None:
         rng_g = np.random.default_rng(noise_seed)
-    g1 = gauge.composition_factor(truth.frac1) if composition else np.ones_like(t1)
+    raw_gain = None
+    pumping_dep_mean = None
+    if composition:
+        if use_effusion:
+            raw_gain = gauge.effusion_gain(truth.frac1, gamma=recomb_gamma,
+                                           C_o=pumping_C_o, S_g=pumping_S_g, noble_ratio=pumping_noble_ratio)
+            g1 = raw_gain / raw_gain[0]
+            if pumping_C_o is not None:
+                raw_nopump = gauge.effusion_gain(truth.frac1, gamma=recomb_gamma)
+                pumping_dep_mean = float(np.mean(raw_gain / raw_nopump))
+        else:
+            if pumping_C_o is not None:
+                raise ValueError("pumping_C_o requires use_effusion=True")
+            g1 = gauge.composition_factor(truth.frac1)
+            if v2_active:
+                s_vec = np.array([gauge.SENSITIVITY[k] for k in atm.SPECIES])
+                raw_gain = (truth.frac1 @ s_vec) / truth.frac1.sum(axis=1)
+    else:
+        g1 = np.ones_like(t1)
     off = None
     if beta is not None:
         if variant not in VARIANTS:
             raise ValueError(f"variant must be one of {VARIANTS}, got {variant!r}")
         off = _offset_truth(truth, beta)
-    meas1 = gauge.measure(rho1, K1, g1, rng_g, b=None if off is None else off["b1"])
+    floor_val = gauge.NOISE_FLOOR if noise_floor is None else float(noise_floor)
+    meas1 = gauge.measure(rho1, K1, g1, rng_g, floor=floor_val, b=None if off is None else off["b1"])
     dens1, skip, bhat1 = meas1, None, None  # what the estimator integrates and bins
     tau_m = gauge.TAU_B if tau_model is None else float(tau_model)
     if off is not None and variant == "B":
@@ -159,12 +297,45 @@ def run_cell(h_km, grade, eps_B=0.0, n_orb=1, days=14.0, use_cache=True, mc_draw
     B_model = truth.B_true * (1 + eps_B)
     cr_model = orbit.C_R * (1 + SRP_MODEL_ERR)
     arc_len = n_orb * truth.T_orb
-    a = anchor.compute(t1, dens1, tp, rp, vp, arc_len, B_model, cr_model)
     inv = estimator == "inv"
     zkey = "z_inv" if inv else "z"
-    r_std, r_mean = anchor.monte_carlo_R(truth, K1 * g1, arc_len, grade, B_model, cr_model,
-                                         n=mc_draws, seed=MC_SEED, which=zkey)
-    R = r_std**2
+    dyn_rms_pos_mean = None
+    if use_dynamic_arc:
+        arcs_idx = anchor.arc_indices(tp, arc_len)
+        sigma_r = max(pod.GRADES[grade][0], 0.05)
+        # Unclipped 60 s smoothed gauge series for smooth DOP853 integration (zero floor-clip bias)
+        dt_bin = 60.0
+        t_bin, d_bin = gauge.bin_mean(t1, dens1, dt_bin)
+        fit_tasks = []
+        for i0, i1 in arcs_idx:
+            tk = tp[i0 : i1 + 1]
+            rk = rp[i0 : i1 + 1]
+            b0 = max(0, int(np.searchsorted(t_bin, tk[0])) - 1)
+            b1 = min(len(t_bin), int(np.searchsorted(t_bin, tk[-1])) + 2)
+            fit_tasks.append((tk, rk, float(t_bin[b0]), dt_bin, d_bin[b0:b1], B_model, cr_model, sigma_r, fit_cr))
+        if len(fit_tasks) >= 12:
+            with concurrent.futures.ProcessPoolExecutor(max_workers=min(len(fit_tasks), 16)) as ex:
+                fit_outs = list(ex.map(_fit_dynamic_arc_worker, fit_tasks))
+        else:
+            fit_outs = [_fit_dynamic_arc_worker(ft) for ft in fit_tasks]
+        z_inv_arr = np.array([o[0] for o in fit_outs], dtype=float)
+        sig_arr = np.array([o[1] for o in fit_outs], dtype=float)
+        dyn_rms_pos_mean = float(np.mean([o[2] for o in fit_outs]))
+        a = {
+            "t_start": tp[arcs_idx[:, 0]],
+            "t_end": tp[arcs_idx[:, 1]],
+            "z_inv": z_inv_arr,
+            "z": 1.0 / np.where(np.abs(z_inv_arr) > 1e-12, z_inv_arr, 1e-12),
+        }
+        # Formal WLS POD uncertainty combined with realistic 1.5% residual non-grav/gauge-integral floor
+        r_std = float(np.hypot(np.median(sig_arr), 0.015))
+        r_mean = float(np.mean(z_inv_arr))
+        R = r_std**2
+    else:
+        a = anchor.compute(t1, dens1, tp, rp, vp, arc_len, B_model, cr_model)
+        r_std, r_mean = anchor.monte_carlo_R(truth, K1 * g1, arc_len, grade, B_model, cr_model,
+                                             n=mc_draws, seed=MC_SEED, which=zkey)
+        R = r_std**2
     res2 = None
     if off is not None and variant == "C":
         # 2-state [y, d]: z_inv = y - d q_k, q_k = rho_s W_k / I_gauge,k, rho_s = median rho_meas over the first arc
@@ -175,13 +346,14 @@ def run_cell(h_km, grade, eps_B=0.0, n_orb=1, days=14.0, use_cache=True, mc_draw
     else:
         res_kf = kf.run(a["t_end"], a[zkey], R, nis_gate=nis_gate, gate_action=gate_action)
 
-    # truth K_eff per arc: kernel-weighted K*g over the arc, times (1+eps_B)
+    # truth K_eff per arc: kernel-weighted K*g over the arc, times (1+eps_B) (and / (cd/cd_fixed) for Sentman)
     w1 = _truth_kernel(truth)
     L = int(round((a["t_end"][0] - a["t_start"][0])))
     idx = (np.arange(len(a["z"])) * L)[:, None] + np.arange(L + 1)[None, :]
-    den = simpson((rho1 * w1)[idx], dx=1.0, axis=1)
+    cd_ratio1 = (cd1 / orbit.cd_of_h(h_km * 1e3)) if (cd1 is not None and cd_model == "sentman") else 1.0
+    den = simpson((rho1 * cd_ratio1 * w1)[idx], dx=1.0, axis=1)
     keff_true = simpson((K1 * g1 * rho1 * w1)[idx], dx=1.0, axis=1) / den * (1 + eps_B)
-    gbar = simpson((g1 * rho1 * w1)[idx], dx=1.0, axis=1) / den
+    gbar = simpson((g1 * rho1 * w1)[idx], dx=1.0, axis=1) / simpson((rho1 * w1)[idx], dx=1.0, axis=1)
 
     # 30 s products
     tb, meas_b = gauge.bin_mean(t1, dens1, 30.0, skip=skip, min_valid=None if skip is None else gauge.MIN_VALID)
@@ -219,6 +391,37 @@ def run_cell(h_km, grade, eps_B=0.0, n_orb=1, days=14.0, use_cache=True, mc_draw
         "acc_uncal": acc_uncal,
         "ksig_final_rel": float(np.sqrt(res_kf.P[-1]) / res_kf.x[-1]),
     }
+    if v2_active:
+        out.update({
+            "use_effusion": bool(use_effusion),
+            "recomb_gamma": float(np.mean(recomb_gamma)) if np.ndim(recomb_gamma) > 0 else float(recomb_gamma),
+            "f107": float(f107),
+            "f107a": float(f107 if f107a is None else f107a),
+            "ap": float(ap),
+        })
+        if raw_gain is not None:
+            out.update({
+                "raw_gain_mean": float(np.mean(raw_gain)),
+                "raw_gain_min": float(np.min(raw_gain)),
+                "raw_gain_max": float(np.max(raw_gain)),
+            })
+        if pumping_dep_mean is not None:
+            out["pumping_depression_mean"] = pumping_dep_mean
+        if wave2_active:
+            out.update({
+                "use_dynamic_arc": bool(use_dynamic_arc),
+                "cd_model": cd_model,
+                "use_scalar_storm": bool(use_scalar_storm),
+                "has_ap_profile": ap_profile is not None,
+            })
+            if dyn_rms_pos_mean is not None:
+                out["dyn_rms_pos_mean_m"] = dyn_rms_pos_mean
+            if cd1 is not None:
+                out.update({
+                    "cd_mean": float(np.mean(cd1)),
+                    "cd_min": float(np.min(cd1)),
+                    "cd_max": float(np.max(cd1)),
+                })
     if nis_gate is not None:
         degraded_b = res_kf.degraded_at(tb)
         out.update({"nis_gate": float(nis_gate), "gate_action": gate_action,
