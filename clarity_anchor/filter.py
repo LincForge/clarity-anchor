@@ -33,7 +33,7 @@ class KFResult:
     def degraded_at(self, tq):
         """Causal degraded flag: that of the latest update with time <= tq (False before the first, or gate off)."""
         tq = np.asarray(tq, float)
-        if self.degraded is None:
+        if self.degraded is None or len(self.t) == 0:
             return np.zeros(tq.shape, bool)
         i = np.searchsorted(self.t, tq, side="right") - 1
         return np.where(i >= 0, self.degraded[np.clip(i, 0, None)], False)
@@ -41,16 +41,20 @@ class KFResult:
     def at(self, tq):
         """Causal estimate: latest posterior with update time <= tq (prior X0 before the first)."""
         tq = np.asarray(tq, float)
+        if len(self.t) == 0:
+            return np.full(tq.shape, X0, float)
         i = np.searchsorted(self.t, tq, side="right") - 1
         return np.where(i >= 0, self.x[np.clip(i, 0, None)], X0)
 
     def sigma_at(self, tq):
         tq = np.asarray(tq, float)
+        if len(self.t) == 0:
+            return np.full(tq.shape, math.sqrt(P0), float)
         i = np.searchsorted(self.t, tq, side="right") - 1
         return np.sqrt(np.where(i >= 0, self.P[np.clip(i, 0, None)], P0))
 
 
-def _check_gate(nis_gate, gate_action, z, R):
+def _check_gate(nis_gate, gate_action):
     """DbC (daemon zone): fail fast on a hostile gate. Returns the gate as a float, or None when it is off."""
     if gate_action not in GATE_ACTIONS:
         raise ValueError(f"gate_action must be one of {GATE_ACTIONS}, got {gate_action!r}")
@@ -59,10 +63,45 @@ def _check_gate(nis_gate, gate_action, z, R):
     if isinstance(nis_gate, bool) or not isinstance(nis_gate, (int, float, np.integer, np.floating)) or not (
             math.isfinite(nis_gate) and nis_gate > 0.0):
         raise ValueError(f"nis_gate must be a finite number > 0 or None, got {nis_gate!r}")
-    # NaN compares false with everything, so a NaN innovation would never trip the gate: reject it up front
-    if not (np.all(np.isfinite(np.asarray(z, float))) and np.isfinite(R) and R >= 0):
-        raise ValueError("run: with the innovation gate on, measurements and R must be finite (R >= 0)")
     return float(nis_gate)
+
+
+def _check_finite_scalar(name: str, val, *, non_negative: bool = False) -> float:
+    """DbC (daemon zone): convert a scalar parameter to float and reject bool / non-finite / negative values."""
+    cond = "finite and >= 0" if non_negative else "finite"
+    if isinstance(val, bool) or not isinstance(val, (int, float, np.integer, np.floating)) or not (
+        math.isfinite(val) and (not non_negative or val >= 0.0)
+    ):
+        raise ValueError(f"run: {name} must be {cond}, got {val!r}")
+    return float(val)
+
+
+def _check_run_inputs(t_meas, z, R, x0, p0, q_rel, t0):
+    """DbC (daemon zone): fail fast on hostile floats, negative variance/noise, or non-monotonic timestamps."""
+    t_arr = np.asarray(t_meas, dtype=float)
+    z_arr = np.asarray(z, dtype=float)
+    if t_arr.ndim != 1 or z_arr.ndim != 1 or len(t_arr) != len(z_arr):
+        raise ValueError(
+            f"run: t_meas and z must be 1-D sequences of equal length, got shapes {t_arr.shape} and {z_arr.shape}"
+        )
+    if not np.all(np.isfinite(t_arr)):
+        raise ValueError("run: t_meas must contain only finite timestamps")
+    if not np.all(np.isfinite(z_arr)):
+        raise ValueError("run: measurements z must be finite")
+    R_f = _check_finite_scalar("R", R, non_negative=True)
+    x0_f = _check_finite_scalar("x0", x0)
+    p0_f = _check_finite_scalar("p0", p0, non_negative=True)
+    q_rel_f = _check_finite_scalar("q_rel", q_rel, non_negative=True)
+    t0_f = _check_finite_scalar("t0", t0)
+    if len(t_arr) > 0:
+        dt0 = float(t_arr[0]) - t0_f
+        if not math.isfinite(dt0) or dt0 < 0.0:
+            raise ValueError(f"run: t_meas[0] ({t_arr[0]}) must be >= t0 ({t0_f}) with finite dt")
+        if len(t_arr) > 1:
+            dts = np.diff(t_arr)
+            if not np.all(np.isfinite(dts)) or np.any(dts < 0.0):
+                raise ValueError("run: t_meas must be non-decreasing with finite dt")
+    return t_arr, z_arr, R_f, x0_f, p0_f, q_rel_f, t0_f
 
 
 def _nis(nu: float, S: float) -> float:
@@ -78,12 +117,12 @@ def run(t_meas, z, R, x0=X0, p0=P0, q_rel=Q_REL, t0=0.0, nis_gate=None, gate_act
     Round 4: with nis_gate set, an update with |nis| > nis_gate is flagged in KFResult.degraded and handled
     according to gate_action (see GATE_ACTIONS). KFResult.nis is filled in either case.
     """
-    gate = _check_gate(nis_gate, gate_action, z, R)
-    x, P, tp = float(x0), float(p0), float(t0)
-    n = len(z)
+    gate = _check_gate(nis_gate, gate_action)
+    t_arr, z_arr, R, x, P, q_rel, tp = _check_run_inputs(t_meas, z, R, x0, p0, q_rel, t0)
+    n = len(z_arr)
     xs, Ps, nis = np.empty(n), np.empty(n), np.empty(n)
     degraded = None if gate is None else np.zeros(n, bool)
-    for k, (tk, zk) in enumerate(zip(t_meas, z)):
+    for k, (tk, zk) in enumerate(zip(t_arr, z_arr)):
         P += q_rel * x * x * (tk - tp)  # random-walk predict (state unchanged)
         nu = zk - x
         nis[k] = _nis(nu, P + R)
@@ -92,7 +131,7 @@ def run(t_meas, z, R, x0=X0, p0=P0, q_rel=Q_REL, t0=0.0, nis_gate=None, gate_act
         if fired:
             degraded[k] = True
             if gate_action == "inflate":
-                Rk = nu * nu / (gate * gate) - P  # > R here: makes |nu| / sqrt(P + Rk) equal to the gate
+                Rk = max(R, nu * nu / (gate * gate) - P)  # >= R: makes |nu| / sqrt(P + Rk) equal to the gate
         S = P + Rk
         if S > 0.0 and not (fired and gate_action == "hold"):  # S = 0 (P = R = 0): nothing to weigh, keep the state
             G = P / S
@@ -100,7 +139,7 @@ def run(t_meas, z, R, x0=X0, p0=P0, q_rel=Q_REL, t0=0.0, nis_gate=None, gate_act
             P *= 1.0 - G
         tp = tk
         xs[k], Ps[k] = x, P
-    return KFResult(np.asarray(t_meas, float), xs, Ps, nis, degraded)
+    return KFResult(t_arr, xs, Ps, nis, degraded)
 
 
 # ---------------------------------------------------------------------------------------------
